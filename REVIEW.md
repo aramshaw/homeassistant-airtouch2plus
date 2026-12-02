@@ -6,6 +6,7 @@
 - The connection dies and doesn't come back, or entities show stale values instead of going unavailable.
 - Blocking I/O in the event loop, or an unhandled exception in the read loop, which takes HA's startup or the integration down.
 - A migration (registry or device clean-up) that isn't idempotent or removes something the user set (area, name).
+- Private details in a public file, test, commit or PR body (see "Public repo" in CLAUDE.md). Any such finding fails the PR.
 
 ## Always check
 - Unique ID formats are unchanged (list in CLAUDE.md); any new one has a migration and a test.
@@ -15,7 +16,7 @@
 - Migration code runs safely twice and only fills an area or name when the user hasn't set one.
 
 ## Skip
-- `custom_components/airtouch2plus/airtouch2/at2/` and `protocol/at2/` (original AirTouch 2, not 2+; unused by Adam).
+- `custom_components/airtouch2plus/airtouch2/at2/` and `protocol/at2/` (original AirTouch 2, not 2+; not used by this fork's maintainer).
 
 ## Nit cap
 5
