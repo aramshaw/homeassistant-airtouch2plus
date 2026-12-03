@@ -9,6 +9,7 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ### Fixed
 - **A long controller outage no longer floods the Home Assistant log** (#6). Before, every failed reconnect attempt wrote a warning, about one every 20 seconds, so a multi-hour outage filled the log and pushed out other integrations' messages. Now each attempt is only logged at debug level. A summary warning appears on every 6th attempt for the first 10 minutes, then about every 5 minutes. "Connection lost" and "connection restored" are logged as before.
+- **Saving the room control zones no longer fails if a zone name arrives while the screen is open** (#36). Before, the first save after startup could show "Unknown error occurred" if the controller reported a zone name, or a zone appeared, between opening the zones screen and saving it. Now the save uses the zones the screen was opened with, and reopening is not needed.
 - **Zone names now arrive even if the first request for them is lost** (#31). If the connection dropped just as the names were asked for, or the controller never replied, the zones kept their default names ("Group 1") until Home Assistant restarted, and the log showed an unhandled error. Now the request is repeated on a later zone status, at most every 30 seconds, until the names arrive.
 
 ## [0.6.0] - 2026-12-03
