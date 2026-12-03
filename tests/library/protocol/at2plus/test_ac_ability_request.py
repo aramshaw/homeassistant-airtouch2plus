@@ -9,11 +9,11 @@ AC6 "unique IDs unchanged" -> existing tests/test_climate_entity.py::test_unique
 AC7 "real system after several restarts" -> MANUAL
 """
 import asyncio
+import importlib
 import logging
 import unittest
 from unittest.mock import patch
 
-import airtouch2.at2plus.At2PlusClient as client_module
 from airtouch2.at2plus.At2PlusAircon import At2PlusAircon
 from airtouch2.at2plus.At2PlusClient import At2PlusClient
 from airtouch2.common.Buffer import Buffer
@@ -33,6 +33,8 @@ from airtouch2.protocol.at2plus.messages.AcAbilityMessage import (
 from airtouch2.protocol.at2plus.messages.AcStatus import AC_STATUS_LENGTH, AcStatus
 
 LOGGER_NAME = "airtouch2.at2plus.At2PlusClient"
+# The module, not the class the package re-exports under the same name.
+client_module = importlib.import_module("airtouch2.at2plus.At2PlusClient")
 
 
 def _ability(ac_id: int = 0, name: str = "TestModel") -> AcAbility:
@@ -78,7 +80,7 @@ async def _until(condition, timeout: float = 1.0) -> bool:
 
 
 def _timings(reply: float = 0.01, delays: tuple = (0.001, 0.001), slow: float = 0.005):
-    """Short protocol timings for tests (create=True so the red run reaches the asserts)."""
+    """Short protocol timings (create=True: without the fix, tests fail on their asserts)."""
     return [
         patch.object(client_module, "ABILITY_REPLY_TIMEOUT_SECONDS", reply, create=True),
         patch.object(client_module, "ABILITY_RETRY_DELAYS_SECONDS", delays, create=True),
@@ -171,6 +173,23 @@ class TestAbilityRequestRetries(AbilityRequestTestCase):
             self.assertTrue(await _until(lambda: len(self.ability_requests()) >= 8))
         warnings = [r for r in logs.records if r.levelno == logging.WARNING]
         self.assertEqual(len(warnings), 1)
+
+    async def test_no_warning_when_the_last_fast_attempt_succeeds(self):
+        self.use_timings()  # two pauses: three fast attempts
+
+        async def answer_third_request(msg):
+            self.sent.append(msg)
+            if isinstance(msg, RequestAcAbilityMessage) and len(self.ability_requests()) == 3:
+                asyncio.get_running_loop().create_task(
+                    self.receive(_ability_frame(_ability().to_bytes())))
+
+        self.client._client.send = answer_third_request
+        with self.assertNoLogs(LOGGER_NAME, level="WARNING"):
+            await self.receive(_status_frame(0))
+            self.assertTrue(await _until(lambda: len(self.ability_requests()) == 3))
+            self.assertTrue(await _until(lambda: self.client.aircons_by_id[0].ability is not None))
+            await asyncio.sleep(0.02)
+        self.assertEqual(len(self.ability_requests()), 3)
 
     async def test_a_failed_send_does_not_end_the_retries(self):
         self.use_timings()

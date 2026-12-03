@@ -3,6 +3,7 @@ from __future__ import annotations
 
 # Use the airtouch2 library bundled in this integration (no pip/git needed at
 # install time). This must run before importing airtouch2.
+import asyncio
 import logging
 import os
 import sys
@@ -24,6 +25,25 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.CLIMATE, Platform.FAN, Platform.NUMBER, Platform.SELECT, Platform.SENSOR]
 
+# How long setup waits for each aircon's capabilities (model name, modes, fan
+# speeds) before loading the platforms without them (#15).
+ABILITY_WAIT_SECONDS = 10
+
+
+async def _wait_for_abilities(client: At2PlusClient) -> None:
+    """Let entities load with their names and modes. Carry on without them
+    after the timeout: they are applied whenever they arrive."""
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(ac.wait_until_ready() for ac in client.aircons_by_id.values())),
+            ABILITY_WAIT_SECONDS,
+        )
+    except TimeoutError:
+        _LOGGER.warning(
+            "AirTouch aircon capabilities not received within %s s; continuing without them",
+            ABILITY_WAIT_SECONDS,
+        )
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up airtouch2 from a config entry."""
@@ -38,6 +58,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await client.wait_for_ac()
         if not client.aircons_by_id:
             raise ConfigEntryNotReady("No AC units were found")
+        await _wait_for_abilities(client)
         hass.data[DOMAIN][entry.entry_id] = client
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         # Zones now sit on the aircon device: keep their rooms, drop the old

@@ -74,3 +74,7 @@ class At2PlusAircon:
     def _set_ability(self, ability: AcAbility):
         self.ability = ability
         self._ready.set()
+        # Entities pick up the name, modes and fan speeds without waiting
+        # for the next status.
+        for callback in self._callbacks:
+            callback()

@@ -7,6 +7,9 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 ### Changed
 - **The aircon's current temperature now shows in tenths of a degree** (#14). It was rounded to whole degrees, so 23.7 °C read as 24. The set-point still moves in whole degrees. The climate entity also moves to Home Assistant's `native_` temperature properties, which stop the deprecation warning on 2026.11 and keep it working in 2027.11. Home Assistant 2026.11.0 or later is now required.
 
+### Fixed
+- **The aircon gets its name and modes even when its capabilities reply is slow or lost** (#15). Before, a fresh install could name the aircon `at2plus_ac_0` and show a climate card with no modes, a lost reply left it that way until the next restart, and a restart could log "Task was destroyed but it is pending". Now setup waits briefly for the capabilities, a missing or garbled reply is asked for again, the entities update as soon as it arrives, and stopping the integration leaves no task behind.
+
 ## [0.5.2] - 2026-12-02
 
 ### Added
