@@ -121,6 +121,7 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
 
     def __init__(self) -> None:
         self._zones: dict[str, dict[str, Any]] = {}
+        self._labels: dict[int, str] = {}  # the zones form's labels, kept for the submit
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         return await self.async_step_zones()
@@ -130,20 +131,22 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
         if client is None:
             # Zones come from the running client; there is none until setup succeeds.
             return self.async_abort(reason="not_loaded")
-        labels = _zone_labels(client.groups_by_id)
 
         if user_input is not None:
+            # Reuse the labels the form was built with: names can arrive from
+            # the controller between showing and saving (#36).
             self._zones = {}
-            for zone_id, label in labels.items():
+            for zone_id, label in self._labels.items():
                 zone: dict[str, Any] = {CONF_TARGET: user_input[f"{label} target"]}
                 if user_input.get(f"{label} sensor"):
                     zone[CONF_SENSOR] = user_input[f"{label} sensor"]
                 self._zones[str(zone_id)] = zone
             return await self.async_step_tuning()
 
+        self._labels = _zone_labels(client.groups_by_id)
         saved = config_from_options(self.config_entry.options).zones
         schema: dict[Any, Any] = {}
-        for zone_id, label in labels.items():
+        for zone_id, label in self._labels.items():
             zone_settings = saved.get(zone_id, ZoneSettings())
             # A suggested value, not a default, so the sensor can be cleared.
             schema[vol.Optional(f"{label} sensor", description={"suggested_value": zone_settings.sensor})] = (
