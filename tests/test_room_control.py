@@ -24,8 +24,10 @@ from custom_components.airtouch2plus.room_control import (
     Config,
     Mode,
     Reason,
+    SetpointState,
     Snapshot,
     Zone,
+    supervise,
     tick,
 )
 
@@ -416,3 +418,398 @@ def test_warm_room_in_cool_converges_without_chattering():
     late_changes = [c for c in changes if c[0] >= 4 * 3600]
     assert len(late_changes) <= 2
     assert len(changes) <= 20
+
+
+# Issue #21: set-point supervisor. Rooms, temperatures and set-points are made up.
+#
+# S1 "short room at 100% for the short time: one step towards demand" -> unit (fake clock)
+# S2 "short for less than the short time: no change" -> unit
+# S3 "all satisfied and dampers near minimum: step back, stop at baseline" -> unit
+# S4 "never outside baseline +/- max offset or 10-35, whole degrees" -> unit (long run)
+# S5 "pauses: no change with a reason, timers restart" -> unit
+# S6 "stale and off rooms are ignored" -> unit
+# S7 "after a move wait the short time before the next" -> unit
+# S8 "gate passes" -> the gate itself
+
+SHORT_TIME = CONFIG.short_time
+SATISFIED_TIME = CONFIG.satisfied_time
+LOW = rc._lowest(CONFIG)
+
+
+def supervise_for(zones_at, *, seconds, setpoint, baseline, aircon=COOL_ON, state=None, start=0.0,
+                  apply=False, interval=60.0):
+    """Tick the supervisor every `interval` seconds. `zones_at(now)` gives the zones.
+    With `apply`, a recommended set-point becomes the next tick's set-point.
+    Returns (list of (now, recommendation), final state, final set-point)."""
+    state = SetpointState() if state is None else state
+    out = []
+    n = int(seconds // interval)
+    for i in range(n + 1):
+        now = start + i * interval
+        snapshot = Snapshot(now=now, aircon=aircon, zones=tuple(zones_at(now)), other_dampers=(100,))
+        rec, state = supervise(snapshot, setpoint, baseline, state, CONFIG)
+        out.append((now, rec))
+        if apply and rec.setpoint is not None:
+            setpoint = rec.setpoint
+    return out, state, setpoint
+
+
+def short_cool(now, zone_id=1):
+    return zone(zone_id, damper=100, temperature=24.5, target=22.0, now=now)
+
+
+def short_heat(now, zone_id=1):
+    return zone(zone_id, damper=100, temperature=18.5, target=21.0, now=now)
+
+
+def happy_cool(now, zone_id=1):
+    return zone(zone_id, damper=LOW, temperature=22.1, target=22.0, now=now)
+
+
+def moves(out):
+    return [(now, rec.setpoint) for now, rec in out if rec.setpoint is not None]
+
+
+# S1
+
+
+def test_cool_short_room_steps_set_point_down():
+    out, _, _ = supervise_for(lambda n: [short_cool(n)], seconds=SHORT_TIME, setpoint=24, baseline=24)
+    assert moves(out) == [(SHORT_TIME, 23)]
+    assert out[-1][1].reason is Reason.ROOM_SHORT
+
+
+def test_heat_short_room_steps_set_point_up():
+    out, _, _ = supervise_for(
+        lambda n: [short_heat(n)], seconds=SHORT_TIME, setpoint=21, baseline=21, aircon=HEAT_ON
+    )
+    assert moves(out) == [(SHORT_TIME, 22)]
+
+
+def test_short_needs_damper_fully_open():
+    def zones(n):
+        return [zone(damper=95, temperature=24.5, target=22.0, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SHORT_TIME * 3, setpoint=24, baseline=24)
+    assert moves(out) == []
+
+
+def test_short_threshold_is_exclusive():
+    def zones(n):
+        return [zone(damper=100, temperature=23.0, target=22.0, now=n)]  # exactly 1.0 over
+
+    out, _, _ = supervise_for(zones, seconds=SHORT_TIME * 3, setpoint=24, baseline=24)
+    assert moves(out) == []
+
+
+def test_room_short_the_comfortable_way_is_not_short():
+    # Cool, room colder than target at a fully open damper: not short.
+    def zones(n):
+        return [zone(damper=100, temperature=20.0, target=22.0, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SHORT_TIME * 3, setpoint=24, baseline=24)
+    assert moves(out) == []
+
+
+def test_any_one_short_room_is_enough():
+    def zones(n):
+        return [happy_cool(n, 1), short_cool(n, 2)]
+
+    out, _, _ = supervise_for(zones, seconds=SHORT_TIME, setpoint=24, baseline=24)
+    assert moves(out) == [(SHORT_TIME, 23)]
+
+
+# S2
+
+
+def test_short_for_less_than_short_time_gives_no_change():
+    out, _, _ = supervise_for(
+        lambda n: [short_cool(n)], seconds=SHORT_TIME - 60, setpoint=24, baseline=24
+    )
+    assert moves(out) == []
+
+
+def test_short_timer_restarts_when_room_recovers():
+    def zones(n):
+        # Short for 15 minutes, fine for one tick, short again.
+        recovered = 15 * 60 + 60 <= n < 15 * 60 + 120
+        return [happy_cool(n) if recovered else short_cool(n)]
+
+    out, _, _ = supervise_for(zones, seconds=15 * 60 + 120 + SHORT_TIME - 120, setpoint=24, baseline=24)
+    assert moves(out) == []
+
+
+def test_short_timer_is_per_room():
+    # Two rooms take turns being short; neither is short for the short time.
+    def zones(n):
+        first_turn = int(n // 600) % 2 == 0
+        return [short_cool(n, 1) if first_turn else happy_cool(n, 1),
+                happy_cool(n, 2) if first_turn else short_cool(n, 2)]
+
+    out, _, _ = supervise_for(zones, seconds=SHORT_TIME * 3, setpoint=24, baseline=24)
+    assert moves(out) == []
+
+
+# S3
+
+
+def test_all_satisfied_steps_back_towards_baseline_and_stops():
+    out, _, final = supervise_for(
+        lambda n: [happy_cool(n)], seconds=SATISFIED_TIME * 6, setpoint=22, baseline=24, apply=True
+    )
+    assert moves(out) == [(SATISFIED_TIME, 23), (SATISFIED_TIME * 2, 24)]
+    assert final == 24
+    assert out[-1][1].reason is Reason.AT_BASELINE
+
+
+def test_all_satisfied_steps_back_down_in_heat_too():
+    def zones(n):
+        return [zone(damper=LOW, temperature=20.9, target=21.0, now=n)]
+
+    out, _, final = supervise_for(
+        zones, seconds=SATISFIED_TIME * 6, setpoint=23, baseline=21, aircon=HEAT_ON, apply=True
+    )
+    assert final == 21
+    assert [s for _, s in moves(out)] == [22, 21]
+
+
+def test_past_target_the_comfortable_way_counts_as_satisfied():
+    def zones(n):
+        return [zone(damper=LOW, temperature=20.0, target=22.0, now=n)]  # cool, room cold
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24)
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+    assert out[-1][1].reason is Reason.SATISFIED
+
+
+def test_damper_just_above_minimum_still_counts_as_near():
+    def zones(n):
+        return [zone(damper=LOW + CONFIG.step, temperature=22.0, target=22.0, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24)
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+
+
+def test_one_damper_well_above_minimum_blocks_step_back():
+    def zones(n):
+        return [happy_cool(n, 1), zone(2, damper=60, temperature=22.0, target=22.0, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24)
+    assert moves(out) == []
+
+
+def test_one_room_outside_deadband_blocks_step_back():
+    def zones(n):
+        return [happy_cool(n, 1), zone(2, damper=LOW, temperature=22.6, target=22.0, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24)
+    assert moves(out) == []
+
+
+def test_satisfied_for_less_than_satisfied_time_gives_no_change():
+    out, _, _ = supervise_for(
+        lambda n: [happy_cool(n)], seconds=SATISFIED_TIME - 60, setpoint=22, baseline=24
+    )
+    assert moves(out) == []
+
+
+def test_set_point_at_baseline_with_all_satisfied_holds():
+    out, _, _ = supervise_for(
+        lambda n: [happy_cool(n)], seconds=SATISFIED_TIME * 3, setpoint=24, baseline=24
+    )
+    assert moves(out) == []
+    assert out[-1][1].reason is Reason.AT_BASELINE
+
+
+# S4
+
+
+@pytest.mark.parametrize("aircon,maker,baseline", [(COOL_ON, short_cool, 24), (HEAT_ON, short_heat, 21)])
+def test_set_point_never_leaves_max_offset(aircon, maker, baseline):
+    out, _, final = supervise_for(
+        lambda n: [maker(n)], seconds=SHORT_TIME * 20, setpoint=baseline, baseline=baseline,
+        aircon=aircon, apply=True,
+    )
+    assert abs(final - baseline) == CONFIG.max_offset
+    assert out[-1][1].reason is Reason.AT_LIMIT
+    assert out[-1][1].setpoint is None
+
+
+def test_set_point_never_leaves_aircon_range_low():
+    out, _, final = supervise_for(
+        lambda n: [short_cool(n)], seconds=SHORT_TIME * 20, setpoint=11, baseline=11, apply=True
+    )
+    assert final == 10  # baseline - 3 would be 8
+
+
+def test_set_point_never_leaves_aircon_range_high():
+    out, _, final = supervise_for(
+        lambda n: [short_heat(n)], seconds=SHORT_TIME * 20, setpoint=34, baseline=34,
+        aircon=HEAT_ON, apply=True,
+    )
+    assert final == 35  # baseline + 3 would be 37
+
+
+def test_every_recommendation_is_a_whole_degree_within_bounds():
+    def zones(n):
+        # Alternate between a long short spell and a long satisfied spell.
+        return [short_cool(n)] if int(n // 14400) % 2 == 0 else [happy_cool(n)]
+
+    out, _, _ = supervise_for(zones, seconds=14400 * 6, setpoint=24, baseline=24, apply=True)
+    seen = [rec.setpoint for _, rec in out if rec.setpoint is not None]
+    assert seen
+    for s in seen:
+        assert isinstance(s, int)
+        assert 24 - CONFIG.max_offset <= s <= 24 + CONFIG.max_offset
+
+
+def test_set_point_outside_the_band_is_never_pushed_further_out():
+    # Baseline moved: the aircon sits 5 above the new baseline's limit.
+    out, _, _ = supervise_for(
+        lambda n: [short_heat(n)], seconds=SHORT_TIME * 2, setpoint=30, baseline=21,
+        aircon=HEAT_ON,
+    )
+    assert all(rec.setpoint is None or rec.setpoint <= 30 for _, rec in out)
+    assert out[-1][1].reason is Reason.AT_LIMIT
+
+
+# S5
+
+
+@pytest.mark.parametrize(
+    "aircon,reason",
+    [
+        (Aircon(on=False, connected=True, mode=Mode.COOL), Reason.AIRCON_OFF),
+        (Aircon(on=True, connected=False, mode=Mode.COOL), Reason.DISCONNECTED),
+        (Aircon(on=True, connected=True, mode=Mode.OTHER), Reason.MODE_NOT_SERVED),
+    ],
+)
+def test_pauses_give_no_change_with_a_reason(aircon, reason):
+    out, _, _ = supervise_for(
+        lambda n: [short_cool(n)], seconds=SHORT_TIME * 3, setpoint=24, baseline=24, aircon=aircon
+    )
+    assert moves(out) == []
+    assert {rec.reason for _, rec in out} == {reason}
+
+
+def test_pause_restarts_the_short_timer():
+    first, state, _ = supervise_for(
+        lambda n: [short_cool(n)], seconds=SHORT_TIME - 60, setpoint=24, baseline=24
+    )
+    off = Aircon(on=False, connected=True, mode=Mode.COOL)
+    _, state, _ = supervise_for(
+        lambda n: [short_cool(n)], seconds=0, setpoint=24, baseline=24, aircon=off,
+        state=state, start=SHORT_TIME,
+    )
+    out, _, _ = supervise_for(
+        lambda n: [short_cool(n)], seconds=SHORT_TIME - 60, setpoint=24, baseline=24,
+        state=state, start=SHORT_TIME + 60,
+    )
+    assert moves(out) == []  # without the reset this would have moved already
+    out, _, _ = supervise_for(
+        lambda n: [short_cool(n)], seconds=SHORT_TIME, setpoint=24, baseline=24,
+        state=state, start=SHORT_TIME + 60,
+    )
+    assert moves(out) == [(SHORT_TIME + 60 + SHORT_TIME, 23)]
+
+
+def test_pause_restarts_the_satisfied_timer():
+    _, state, _ = supervise_for(
+        lambda n: [happy_cool(n)], seconds=SATISFIED_TIME - 60, setpoint=22, baseline=24
+    )
+    off = Aircon(on=False, connected=True, mode=Mode.COOL)
+    _, state, _ = supervise_for(
+        lambda n: [happy_cool(n)], seconds=0, setpoint=22, baseline=24, aircon=off,
+        state=state, start=SATISFIED_TIME,
+    )
+    out, _, _ = supervise_for(
+        lambda n: [happy_cool(n)], seconds=SATISFIED_TIME, setpoint=22, baseline=24,
+        state=state, start=SATISFIED_TIME + 60,
+    )
+    assert moves(out) == [(SATISFIED_TIME + 60 + SATISFIED_TIME, 23)]
+
+
+# S6
+
+
+def test_stale_sensor_room_is_ignored_for_short():
+    def zones(n):
+        return [zone(damper=100, temperature=24.5, target=22.0, reported_at=n - 5000, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SHORT_TIME * 3, setpoint=24, baseline=24)
+    assert moves(out) == []
+
+
+def test_stale_sensor_room_does_not_block_satisfied():
+    def zones(n):
+        stale = zone(2, damper=100, temperature=26.0, target=22.0, reported_at=n - 5000, now=n)
+        return [happy_cool(n, 1), stale]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24)
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+
+
+def test_missing_temperature_is_ignored():
+    def zones(n):
+        return [Zone(zone_id=1, on=True, damper=100, temperature=None, reported_at=None, target=22.0)]
+
+    out, _, _ = supervise_for(zones, seconds=SHORT_TIME * 3, setpoint=24, baseline=24)
+    assert moves(out) == []
+
+
+def test_zone_that_is_off_is_ignored():
+    def zones(n):
+        return [zone(1, on=False, damper=100, temperature=26.0, target=22.0, now=n), happy_cool(n, 2)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24)
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+
+
+def test_no_usable_rooms_means_no_change_and_no_step_back():
+    def zones(n):
+        return [zone(damper=LOW, temperature=22.0, target=22.0, reported_at=n - 5000, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24)
+    assert moves(out) == []
+    assert out[-1][1].reason is Reason.NO_ROOMS
+
+
+# S7
+
+
+def test_after_a_move_wait_the_short_time_before_the_next():
+    out, _, final = supervise_for(
+        lambda n: [short_cool(n)], seconds=SHORT_TIME * 3, setpoint=24, baseline=24, apply=True
+    )
+    assert moves(out) == [(SHORT_TIME, 23), (SHORT_TIME * 2, 22), (SHORT_TIME * 3, 21)]
+    assert final == 21
+
+
+def test_unechoed_move_does_not_repeat_early():
+    # The aircon never echoes: the supervisor keeps being told 24.
+    out, _, _ = supervise_for(
+        lambda n: [short_cool(n)], seconds=SHORT_TIME * 2 - 60, setpoint=24, baseline=24
+    )
+    assert moves(out) == [(SHORT_TIME, 23)]
+
+
+def test_step_back_waits_the_satisfied_time_after_a_move():
+    out, _, _ = supervise_for(
+        lambda n: [happy_cool(n)], seconds=SATISFIED_TIME * 2 - 60, setpoint=21, baseline=24,
+        apply=True,
+    )
+    assert moves(out) == [(SATISFIED_TIME, 22)]
+
+
+# Scenario: a short spell, then recovery, ends back at baseline.
+
+
+def test_short_spell_then_recovery_returns_to_baseline():
+    def zones(n):
+        return [short_cool(n)] if n < SHORT_TIME * 2 + 60 else [happy_cool(n)]
+
+    out, _, final = supervise_for(
+        zones, seconds=SHORT_TIME * 2 + SATISFIED_TIME * 6, setpoint=24, baseline=24, apply=True
+    )
+    assert min(s for _, s in moves(out)) == 22
+    assert final == 24
