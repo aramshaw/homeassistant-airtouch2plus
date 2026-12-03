@@ -1,7 +1,6 @@
 """Config flow for airtouch2 integration."""
 from __future__ import annotations
 
-from collections import Counter
 import logging
 from typing import Any
 
@@ -21,7 +20,7 @@ from homeassistant.helpers.selector import (
     NumberSelectorMode,
 )
 
-from .const import CONF_MANUAL_HOLD, CONF_SENSOR, CONF_TARGET, CONF_ZONES, DOMAIN
+from .const import CONF_MANUAL_HOLD, CONF_SENSOR, CONF_TARGET, CONF_ZONES, DOMAIN, zone_labels
 from .room_control import Settings, ZoneSettings, config_from_options
 
 _LOGGER = logging.getLogger(__name__)
@@ -143,7 +142,7 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
                 self._zones[str(zone_id)] = zone
             return await self.async_step_tuning()
 
-        self._labels = _zone_labels(client.groups_by_id)
+        self._labels = zone_labels(client.groups_by_id)
         saved = config_from_options(self.config_entry.options).zones
         schema: dict[Any, Any] = {}
         for zone_id, label in self._labels.items():
@@ -167,17 +166,6 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
             for key, (low, high, step) in TUNING_RANGES.items()
         }
         return self.async_show_form(step_id="tuning", data_schema=vol.Schema(schema))
-
-
-def _zone_labels(groups_by_id: dict[int, Any]) -> dict[int, str]:
-    """Each zone's name as its entities show it. Two zones with the same name
-    get their ids added, so neither one's fields overwrite the other's."""
-    names = {
-        zone_id: group.name if group.name is not None else f"Group {zone_id}"
-        for zone_id, group in sorted(groups_by_id.items())
-    }
-    counts = Counter(names.values())
-    return {zone_id: name if counts[name] == 1 else f"{name} ({zone_id})" for zone_id, name in names.items()}
 
 
 def _tuning_values(settings: Settings) -> dict[str, float]:
