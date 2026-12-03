@@ -45,6 +45,10 @@ ABILITY_REPLY_TIMEOUT_SECONDS = 5
 ABILITY_RETRY_DELAYS_SECONDS = (1, 2, 4)
 ABILITY_SLOW_RETRY_SECONDS = 60
 
+# The zone names are asked for when groups first appear, and again on a later
+# group status while no reply has been applied, at most this often.
+GROUP_NAMES_RETRY_SECONDS = 30
+
 
 class At2PlusClient:
     def __init__(self, host: str, dump_responses: bool = False, task_creator: TaskCreator = asyncio.create_task):
@@ -72,6 +76,9 @@ class At2PlusClient:
         # Set by every ability reply, good or garbled, to wake the request.
         self._ability_reply = asyncio.Event()
         self._found_ac = asyncio.Event()
+        # Zone names are asked for until a reply is applied (#31).
+        self._names_needed = False
+        self._names_requested_at: float | None = None
         self._new_group_callbacks: list[Callback] = []
         self._console_temperature_callbacks: list[Callback] = []
         self._favourite_callbacks: list[Callback] = []
@@ -229,6 +236,7 @@ class At2PlusClient:
                 group_names_subdata = message.data_buffer.read_remaining()
                 for id, name in group_names_from_subdata(group_names_subdata).items():
                     self.groups_by_id[id]._update_name(name)
+                self._names_needed = False
             elif subheader.sub_type == ExtendedMessageSubType.ERROR:
                 # NYI
                 pass
@@ -430,9 +438,8 @@ class At2PlusClient:
 
     async def _handle_group_status_message(self, message: GroupStatusMessage):
         _LOGGER.debug("Handling group status message")
-        request_names: bool = False
         if not len(self.groups_by_id):
-            request_names = True
+            self._names_needed = True
         for status in message.statuses:
             if status.id not in self.groups_by_id.keys():
                 _LOGGER.debug(f"New group ({status.id}) found")
@@ -442,6 +449,26 @@ class At2PlusClient:
             self.groups_by_id[status.id]._update_status(status)
             _LOGGER.debug(f"Updated group {status.id} with value {status}")
         _LOGGER.debug("Finished handling group status message")
-        if request_names:
-            _LOGGER.debug("Requesting all group names")
+        await self._request_group_names()
+
+    async def _request_group_names(self) -> None:
+        """Ask for the zone names until a reply is applied.
+
+        Called on every group status. Sent at most once per
+        GROUP_NAMES_RETRY_SECONDS, so a controller that never replies is not
+        flooded. A send lost to a dropped connection is logged and the names
+        are asked for again on a later group status.
+        """
+        if not self._names_needed:
+            return
+        now = monotonic()
+        if self._names_requested_at is not None and now - self._names_requested_at < GROUP_NAMES_RETRY_SECONDS:
+            return
+        _LOGGER.debug("Requesting all group names")
+        try:
             await self._client.send(RequestGroupNamesMessage())
+        except ConnectionError as e:
+            # Disconnected: not sent, so the next group status asks again.
+            _LOGGER.debug(f"Group names request not sent: {e}")
+            return
+        self._names_requested_at = now
