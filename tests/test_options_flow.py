@@ -117,6 +117,32 @@ def test_two_zones_with_the_same_name_keep_separate_settings():
     assert config_from_options(options).zones == {3: ZoneSettings(None, 20.0), 4: ZoneSettings(None, 24.0)}
 
 
+def test_a_zone_renamed_while_the_form_is_open_still_saves_under_its_id():
+    # #36: AC1 "renamed between show and submit still saves" -> unit (flow through the stubs)
+    groups = {0: group(0, "Lounge"), 1: group(1, None)}
+    flow = options_flow(groups=groups)
+    run(flow.async_step_init())
+    groups[1].name = "Study"  # the controller reports the name after the form was shown
+
+    run(flow.async_step_zones({"Lounge target": 21.0, "Group 1 target": 23.0}))
+    options = run(flow.async_step_tuning(tuning_input()))["data"]
+
+    assert config_from_options(options).zones == {0: ZoneSettings(None, 21.0), 1: ZoneSettings(None, 23.0)}
+
+
+def test_a_zone_added_while_the_form_is_open_does_not_break_the_save():
+    # #36: AC2 "added between show and submit doesn't break the save" -> unit (flow through the stubs)
+    groups = {0: group(0, "Lounge")}
+    flow = options_flow(groups=groups)
+    run(flow.async_step_init())
+    groups[1] = group(1, "Study")
+
+    run(flow.async_step_zones({"Lounge target": 21.0}))
+    options = run(flow.async_step_tuning(tuning_input()))["data"]
+
+    assert sorted(options[CONF_ZONES]) == ["0"]  # AC3: still keyed by zone id
+
+
 def test_every_tuning_setting_has_a_label():
     component = Path(config_flow.__file__).parent
     for name in ("strings.json", os.path.join("translations", "en.json")):
