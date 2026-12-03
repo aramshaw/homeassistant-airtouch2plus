@@ -233,7 +233,10 @@ def _apply_airflow_floor(
         if not candidates:
             return
         zone_id = max(candidates, key=lambda z: (demand[z], -z))
-        raised = min(100, proposed[zone_id] + config.step)
+        # Next step-grid value above the current setting, never below the
+        # zone minimum: a zone can sit below the minimum or off the grid.
+        next_step = (proposed[zone_id] // config.step + 1) * config.step
+        raised = min(100, max(_lowest(config), next_step))
         total += raised - proposed[zone_id]
         proposed[zone_id] = raised
         reasons[zone_id] = Reason.AIRFLOW_FLOOR
