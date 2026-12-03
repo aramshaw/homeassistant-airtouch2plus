@@ -4,7 +4,7 @@ All zones, temperatures and targets here are made up.
 
 AC1 "warm room in cool / cold room in heat gets more air" -> unit (direct calls)
 AC2 "room inside the deadband gets no change" -> unit
-AC3 "recommendations are multiples of 5 within [zone minimum, 100]" -> unit (sweep)
+AC3 "recommendations are multiples of 5 within [zone minimum, 100]" -> unit (sweep, and with the floor active)
 AC4 "second change within the minimum interval is held back" -> unit (fake clock)
 AC5 "total of zones that are on is raised to the airflow floor" -> unit
 AC6 "pauses give no change with a reason, integrator doesn't wind up" -> unit
@@ -101,9 +101,11 @@ def test_inside_deadband_no_change(offset):
 
 def test_deadband_does_not_integrate():
     state = {}
-    z = zone(damper=50, temperature=22.2, target=22.0)
     for t in range(0, 36000, 60):
-        _, state = tick(snap(z, now=float(t)), state, CONFIG)
+        # The sensor reports every tick, so the zone never pauses.
+        z = zone(damper=50, temperature=22.2, target=22.0, now=float(t))
+        recs, state = tick(snap(z, now=float(t)), state, CONFIG)
+        assert recs[1].reason is Reason.IN_DEADBAND
     # After ten hours inside the deadband, stepping just outside it gives the
     # same answer as a fresh controller would.
     just_out = zone(damper=50, temperature=22.5, target=22.0, now=36000.0)
@@ -140,6 +142,28 @@ def test_recommendations_stay_on_step_over_many_ticks():
             damper = recs[1].damper
             assert damper % 5 == 0
             assert CONFIG.zone_min <= damper <= 100
+
+
+@pytest.mark.parametrize("damper, other", [(0, 95), (10, 85), (33, 62), (47, 50)])
+def test_airflow_floor_raise_stays_on_step_and_in_range(damper, other):
+    # Both rooms sit on target, so only the floor moves anything. Zone 1 starts
+    # below the zone minimum or off the step grid, and the shortfall is under
+    # one step, so the floor raises it once.
+    recs, _ = tick(
+        snap(
+            zone(1, damper=damper, temperature=22.0, target=22.0),
+            zone(2, damper=other, temperature=22.0, target=22.0),
+            other_dampers=(),
+        ),
+        {},
+        CONFIG,
+    )
+    assert recs[1].reason is Reason.AIRFLOW_FLOOR
+    value = recs[1].damper
+    assert value is not None
+    assert value % 5 == 0
+    assert CONFIG.zone_min <= value <= 100
+    assert value + other >= CONFIG.airflow_floor
 
 
 # AC4
@@ -297,7 +321,7 @@ def test_pause_resets_integrator(pause):
     assert carried[1].damper == fresh[1].damper
 
 
-def test_pause_never_turns_zone_on_or_off():
+def test_recommendation_carries_only_a_damper_setting():
     # The module only ever recommends damper settings.
     assert set(rc.Recommendation.__dataclass_fields__) == {"zone_id", "damper", "reason"}
 
