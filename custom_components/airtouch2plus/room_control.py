@@ -7,10 +7,14 @@ anywhere. The caller passes a snapshot and the state from the previous call;
 Each zone runs a PI loop on its room temperature. The integrator starts at
 the zone's current damper, so a fresh controller moves the damper by the
 proportional term only.
+
+`supervise` is the outer loop (#21). When dampers alone can't bring a room to
+target, it recommends moving the aircon's set-point a whole degree at a time,
+within a band around a baseline the caller supplies.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from math import ceil
 from typing import Mapping
@@ -39,6 +43,13 @@ class Reason(Enum):
     MODE_NOT_SERVED = "mode_not_served"
     ZONE_OFF = "zone_off"
     SENSOR_STALE = "sensor_stale"
+    # Set-point supervisor (#21)
+    ROOM_SHORT = "room_short"
+    SATISFIED = "satisfied"
+    AT_BASELINE = "at_baseline"
+    AT_LIMIT = "at_limit"
+    NO_ROOMS = "no_rooms"
+    HOLDING = "holding"
 
 
 @dataclass(frozen=True)
@@ -58,6 +69,11 @@ class Config:
     zone_min: int = 30  # damper %
     airflow_floor: int = 100  # total damper % across zones that are on
     stale_after: float = 900.0  # seconds
+    short_threshold: float = 1.0  # °C beyond target, the wrong way, that counts as short
+    short_time: float = 1200.0  # seconds a room must stay short
+    satisfied_time: float = 1200.0  # seconds every room must stay satisfied
+    setpoint_step: int = 1  # °C per set-point move
+    max_offset: int = 3  # °C either side of baseline
 
 
 @dataclass(frozen=True)
@@ -109,6 +125,30 @@ class Recommendation:
     zone_id: int
     damper: int | None
     reason: Reason
+
+
+@dataclass(frozen=True)
+class SetpointState:
+    """What the supervisor carries between ticks.
+
+    `short_since` maps a zone id to when it started being short. Timers are
+    cleared by a pause and restarted by every set-point move.
+    """
+
+    short_since: Mapping[int, float] = field(default_factory=dict)
+    satisfied_since: float | None = None
+
+
+@dataclass(frozen=True)
+class SetpointRecommendation:
+    """`setpoint` is the new whole-degree set-point, or None for no change."""
+
+    setpoint: int | None
+    reason: Reason
+
+
+SETPOINT_MIN = 10  # the aircon's limits (AcControl)
+SETPOINT_MAX = 35
 
 
 def tick(
@@ -171,6 +211,78 @@ def tick(
         if change is not None:
             new_state[zone.zone_id] = replace(new_state[zone.zone_id], last_change=now)
     return recommendations, new_state
+
+
+def supervise(
+    snapshot: Snapshot,
+    setpoint: int,
+    baseline: int,
+    state: SetpointState = SetpointState(),
+    config: Config = Config(),
+) -> tuple[SetpointRecommendation, SetpointState]:
+    """Run one set-point step. `setpoint` is the aircon's current set-point and
+    `baseline` the one Auto started from (or the last manual change).
+
+    Rooms that are off or have a stale sensor are ignored. The caller applies a
+    recommendation and passes the aircon's set-point on the next call; a move
+    restarts the timers, so an unechoed move is not repeated early.
+    """
+    now = snapshot.now
+    pause = _aircon_pause(snapshot.aircon)
+    if pause is not None:
+        return SetpointRecommendation(None, pause), SetpointState()
+
+    mode = snapshot.aircon.mode
+    rooms = [z for z in snapshot.zones if _zone_pause(z, now, config) is None]
+    if not rooms:
+        return SetpointRecommendation(None, Reason.NO_ROOMS), SetpointState()
+
+    short_since = {
+        z.zone_id: state.short_since.get(z.zone_id, now)
+        for z in rooms
+        if z.damper >= 100 and _demand(mode, z) > config.short_threshold + _EPSILON
+    }
+    near_minimum = _lowest(config) + config.step
+    satisfied = all(
+        _demand(mode, z) <= config.deadband + _EPSILON and z.damper <= near_minimum for z in rooms
+    )
+    satisfied_since = (state.satisfied_since if state.satisfied_since is not None else now) if satisfied else None
+    carried = SetpointState(short_since, satisfied_since)
+
+    baseline = min(SETPOINT_MAX, max(SETPOINT_MIN, baseline))
+    lower = max(SETPOINT_MIN, baseline - config.max_offset)
+    upper = min(SETPOINT_MAX, baseline + config.max_offset)
+
+    if any(now - since >= config.short_time for since in short_since.values()):
+        if mode is Mode.COOL:
+            target = max(lower, setpoint - config.setpoint_step)
+            moved = target < setpoint
+        else:
+            target = min(upper, setpoint + config.setpoint_step)
+            moved = target > setpoint
+        if not moved:
+            return SetpointRecommendation(None, Reason.AT_LIMIT), carried
+        return _moved(target, Reason.ROOM_SHORT, rooms, now)
+
+    if satisfied_since is not None and now - satisfied_since >= config.satisfied_time:
+        if setpoint == baseline:
+            return SetpointRecommendation(None, Reason.AT_BASELINE), carried
+        if setpoint > baseline:
+            target = max(baseline, setpoint - config.setpoint_step)
+        else:
+            target = min(baseline, setpoint + config.setpoint_step)
+        return _moved(target, Reason.SATISFIED, rooms, now)
+
+    return SetpointRecommendation(None, Reason.HOLDING), carried
+
+
+def _moved(
+    target: int, reason: Reason, rooms: list[Zone], now: float
+) -> tuple[SetpointRecommendation, SetpointState]:
+    """A move restarts every timer that is still running."""
+    return SetpointRecommendation(target, reason), SetpointState(
+        short_since={z.zone_id: now for z in rooms}, satisfied_since=now
+    )
 
 
 def _aircon_pause(aircon: Aircon) -> Reason | None:
