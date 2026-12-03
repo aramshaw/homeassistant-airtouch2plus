@@ -19,7 +19,7 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .const import DOMAIN
-from .room_control import config_from_options
+from .room_control import config_from_options, only_targets_changed
 from .room_control_runner import RoomControlRunner
 from .zone_migration import migrate_zone_devices
 
@@ -68,7 +68,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Room control, advisory only: it sends nothing to the aircon (#23).
         entry.runtime_data = RoomControlRunner(hass, client, config_from_options(entry.options))
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-        # Saved options take effect by reloading the entry (#22).
+        # Saved options take effect without a restart (#22, #54).
         entry.async_on_unload(entry.add_update_listener(_async_options_updated))
         # Zones now sit on the aircon device: keep their rooms, drop the old
         # per-zone devices (#11). Runs after the platforms have registered them.
@@ -94,7 +94,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Apply saved options without restarting Home Assistant."""
+    """Apply saved options without restarting Home Assistant.
+
+    A change to zone targets alone goes to the running room control, so a
+    target number or schedule doesn't drop the connection (#54). Anything
+    else, including an entry change that leaves the options as they were,
+    reloads the entry (#22).
+    """
+    runner: RoomControlRunner = entry.runtime_data
+    settings = config_from_options(entry.options)
+    if only_targets_changed(runner.settings, settings):
+        runner.update_settings(settings)
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 
