@@ -4,6 +4,9 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Changed
+- **The aircon's current temperature now shows in tenths of a degree** (#14). It was rounded to whole degrees, so 23.7 °C read as 24. The set-point still moves in whole degrees. The climate entity also moves to Home Assistant's `native_` temperature properties, which stop the deprecation warning on 2026.11 and keep it working in 2027.11. Home Assistant 2026.11.0 or later is now required.
+
 ## [0.5.2] - 2026-12-02
 
 ### Added
