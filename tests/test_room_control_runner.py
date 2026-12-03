@@ -387,6 +387,27 @@ def test_an_unapplied_set_point_suggestion_stays_across_ticks(tracker):
     assert seen == [(23, True, "room_short")] * 5
 
 
+def test_a_second_short_room_is_timed_from_when_it_went_short(tracker):
+    """Room A is short from minute 0, Room B from minute 25, and Room A
+    recovers at minute 60. Nothing is applied. Room B has been short for the
+    short time from minute 45, so the suggestion must not drop to holding
+    when Room A recovers."""
+    sys = make_system(zones={1: ZoneSettings(sensor=ROOM_A, target=22.0),
+                             2: ZoneSettings(sensor=ROOM_B, target=22.0)})
+    sys.client.groups_by_id[1].status.damp = 100
+    sys.runner.set_enabled(True)
+
+    seen = {}
+    for minute in range(81):
+        sys.states.set(ROOM_A, 25.0 if minute < 60 else 22.0)
+        sys.states.set(ROOM_B, 25.0 if minute >= 25 else 22.0)
+        sys.runner.tick()
+        seen[minute] = (sys.runner.setpoint.suggested, sys.runner.setpoint.reason.value)
+        sys.clock.now += 60
+
+    assert {m: seen[m] for m in range(20, 81)} == {m: (23, "room_short") for m in range(20, 81)}
+
+
 def _apply_suggestion_later(sys):
     """Suggest 23, then the user sets 23 a few minutes later."""
     _short_room(sys)
@@ -492,6 +513,19 @@ def test_a_manual_set_point_change_becomes_the_new_baseline(tracker):
     sys.runner.tick()
 
     assert sys.runner.baseline == 22
+
+
+def test_a_manual_set_point_change_while_a_suggestion_shows_becomes_the_baseline(tracker):
+    sys = make_system(set_point=24.0)
+    _short_room(sys)
+    assert (sys.runner.setpoint.suggested, sys.runner.setpoint.change) == (23, True)
+
+    sys.client.aircons_by_id[0].status.set_point = 26.0  # not the suggested 23
+    sys.clock.now += 60
+    sys.states.set(ROOM_A, 25.0)
+    sys.runner.tick()
+
+    assert sys.runner.baseline == 26
 
 
 def test_a_set_point_change_the_logic_suggested_keeps_the_baseline(tracker):

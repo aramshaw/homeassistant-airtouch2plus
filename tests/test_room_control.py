@@ -830,6 +830,17 @@ def test_unechoed_move_does_not_repeat_early():
     assert moves(out) == [(SHORT_TIME, 23)]
 
 
+def test_a_move_can_leave_the_timers_running():
+    # A caller that only shows the move (advisory) keeps the timers running.
+    state = SetpointState(short_since={1: 0.0})
+    snapshot = snap(short_cool(SHORT_TIME), happy_cool(SHORT_TIME, 2), now=SHORT_TIME)
+
+    rec, after = supervise(snapshot, 24, 24, state, CONFIG, restart_timers=False)
+
+    assert rec.setpoint == 23
+    assert after == SetpointState(short_since={1: 0.0})
+
+
 def test_step_back_waits_the_satisfied_time_after_a_move():
     out, _, _ = supervise_for(
         lambda n: [happy_cool(n)], seconds=SATISFIED_TIME * 2 - 60, setpoint=21, baseline=24,
