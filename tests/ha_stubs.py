@@ -45,6 +45,22 @@ class FanEntityFeature(enum.IntFlag):
     TURN_ON = 32
 
 
+class ClimateEntityFeature(enum.IntFlag):
+    TARGET_TEMPERATURE = 1
+    FAN_MODE = 8
+    TURN_OFF = 128
+    TURN_ON = 256
+
+
+class HVACMode(enum.StrEnum):
+    OFF = "off"
+    HEAT = "heat"
+    COOL = "cool"
+    HEAT_COOL = "heat_cool"
+    DRY = "dry"
+    FAN_ONLY = "fan_only"
+
+
 class SensorDeviceClass(enum.StrEnum):
     DURATION = "duration"
     TEMPERATURE = "temperature"
@@ -92,6 +108,10 @@ def install() -> None:
 
     _module("homeassistant")
     _module("homeassistant.components")
+    _module("homeassistant.components.climate", ClimateEntity=type("ClimateEntity", (_Entity,), {}),
+            ClimateEntityFeature=ClimateEntityFeature, HVACMode=HVACMode,
+            FAN_AUTO="auto", FAN_DIFFUSE="diffuse", FAN_LOW="low", FAN_MEDIUM="medium",
+            FAN_HIGH="high", FAN_FOCUS="focus", FAN_TOP="top")
     _module("homeassistant.components.fan", FanEntity=type("FanEntity", (_Entity,), {}),
             FanEntityFeature=FanEntityFeature)
     _module("homeassistant.components.number", NumberEntity=type("NumberEntity", (_Entity,), {}),
@@ -99,7 +119,8 @@ def install() -> None:
     _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (_Entity,), {}),
             SensorDeviceClass=SensorDeviceClass, SensorStateClass=SensorStateClass)
     _module("homeassistant.config_entries", ConfigEntry=object)
-    _module("homeassistant.const", CONF_HOST="host", PERCENTAGE="%", Platform=Platform,
+    _module("homeassistant.const", ATTR_TEMPERATURE="temperature", CONF_HOST="host", PERCENTAGE="%",
+            PRECISION_TENTHS=0.1, PRECISION_WHOLE=1.0, Platform=Platform,
             UnitOfTemperature=UnitOfTemperature, UnitOfTime=UnitOfTime)
     _module("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
     _module("homeassistant.exceptions", ConfigEntryNotReady=ConfigEntryNotReady)
