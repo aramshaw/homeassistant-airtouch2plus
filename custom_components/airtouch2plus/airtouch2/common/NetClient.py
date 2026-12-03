@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import socket
+import time
 from typing import Callable
 
 from airtouch2.common.interfaces import Callback, CoroCallback, Serializable, TaskCreator
@@ -13,6 +14,13 @@ CONNECT_TIMEOUT_SECONDS = 10
 WRITE_TIMEOUT_SECONDS = 10
 CLOSE_TIMEOUT_SECONDS = 3
 RECONNECT_MAX_DELAY_SECONDS = 10
+# Outage summary WARNINGs: every 6th attempt for the first 10 minutes, then at
+# most one every 5 minutes. Each attempt itself is only logged at DEBUG.
+RECONNECT_SUMMARY_EVERY_ATTEMPTS = 6
+RECONNECT_SUMMARY_EARLY_SECONDS = 600
+RECONNECT_SUMMARY_LATE_INTERVAL_SECONDS = 300
+
+_monotonic = time.monotonic
 
 # TCP keepalive (from nathanvdh airtouch2 0.9.x): probe after 5 s idle, every
 # 1 s, give up after 5 probes. A dead link is detected in about 10 s instead of
@@ -89,7 +97,7 @@ class NetClient:
             await self._close_connection()
             raise
         except (OSError, asyncio.TimeoutError, ConnectionError) as exc:
-            _LOGGER.warning("AirTouch TCP connect failed: %s", exc)
+            _LOGGER.debug("AirTouch TCP connect failed: %s", exc)
             await self._close_connection()
             return False
         except Exception:
@@ -178,6 +186,8 @@ class NetClient:
     async def _reconnect(self) -> None:
         """Keep retrying with bounded backoff; only one task performs retries."""
         retry = 0
+        started = _monotonic()
+        last_summary = started
         while not self._stop and self._writer is None:
             try:
                 if await self.connect():
@@ -188,7 +198,15 @@ class NetClient:
             except Exception:
                 _LOGGER.exception("AirTouch TCP reconnect setup failed")
             retry += 1
-            if retry == 1 or retry % 6 == 0:
+            now = _monotonic()
+            if now - started <= RECONNECT_SUMMARY_EARLY_SECONDS:
+                summarise = retry == 1 or retry % RECONNECT_SUMMARY_EVERY_ATTEMPTS == 0
+            else:
+                summarise = (
+                    now - last_summary >= RECONNECT_SUMMARY_LATE_INTERVAL_SECONDS
+                )
+            if summarise:
+                last_summary = now
                 _LOGGER.warning("AirTouch TCP reconnect attempt %d failed", retry)
             await asyncio.sleep(min(2 ** min(retry - 1, 4), RECONNECT_MAX_DELAY_SECONDS))
 

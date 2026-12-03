@@ -164,3 +164,106 @@ async def test_connect_callback_failure_cleans_socket():
         await client.stop()
         server.close()
         await server.wait_closed()
+
+
+# Issue #6 reconnect logging
+# AC1 "failed connect logs at DEBUG" -> unit (patched open_connection, caplog)
+# AC2 "summary every 6 attempts, then about every 5 minutes" -> unit (fake clock)
+# AC3 "restored keeps its INFO level" -> unit (fake clock, caplog)
+def _fake_clock(monkeypatch, client_module):
+    clock = [0.0]
+
+    async def fake_sleep(delay):
+        clock[0] += delay
+
+    monkeypatch.setattr(client_module, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(client_module.asyncio, "sleep", fake_sleep)
+    return clock
+
+
+@pytest.mark.asyncio
+async def test_failed_connect_attempt_logs_at_debug(monkeypatch, caplog):
+    import airtouch2.common.NetClient as client_module
+
+    async def refuse(*args, **kwargs):
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(client_module.asyncio, "open_connection", refuse)
+
+    async def noop():
+        pass
+
+    client = NetClient("127.0.0.1", 1, noop, noop)
+    with caplog.at_level("DEBUG", logger=client_module.__name__):
+        assert not await client.connect()
+    failures = [r for r in caplog.records if "connect failed" in r.getMessage()]
+    assert failures
+    assert all(r.levelname == "DEBUG" for r in failures)
+
+
+@pytest.mark.asyncio
+async def test_long_outage_summary_warnings_widen(monkeypatch, caplog):
+    import logging
+
+    import airtouch2.common.NetClient as client_module
+
+    clock = _fake_clock(monkeypatch, client_module)
+
+    async def noop():
+        pass
+
+    client = NetClient("127.0.0.1", 1, noop, noop)
+    attempts = [0]
+
+    async def failing_connect():
+        clock[0] += client_module.CONNECT_TIMEOUT_SECONDS
+        attempts[0] += 1
+        if attempts[0] >= 600:
+            client._stop = True
+        return False
+
+    monkeypatch.setattr(client, "connect", failing_connect)
+
+    summary_times = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            if record.levelno == logging.WARNING:
+                summary_times.append((clock[0], attempts[0]))
+
+    logger = logging.getLogger(client_module.__name__)
+    handler = Capture()
+    logger.addHandler(handler)
+    try:
+        await client._reconnect()
+    finally:
+        logger.removeHandler(handler)
+
+    early = [a for t, a in summary_times if t <= 600]
+    assert early[:3] == [1, 6, 12]
+    late = [t for t, _ in summary_times if t > 600]
+    assert late, "summaries must continue through a long outage"
+    gaps = [b - a for a, b in zip(late, late[1:])]
+    assert all(gap >= 290 for gap in gaps)
+    assert len(summary_times) < 60
+
+
+@pytest.mark.asyncio
+async def test_restored_connection_still_logs_info(monkeypatch, caplog):
+    import airtouch2.common.NetClient as client_module
+
+    _fake_clock(monkeypatch, client_module)
+
+    async def noop():
+        pass
+
+    client = NetClient("127.0.0.1", 1, noop, noop)
+
+    async def connect_ok():
+        return True
+
+    monkeypatch.setattr(client, "connect", connect_ok)
+    with caplog.at_level("INFO", logger=client_module.__name__):
+        await client._reconnect()
+    restored = [r for r in caplog.records if "restored" in r.getMessage()]
+    assert [r.levelname for r in restored] == ["INFO"]
