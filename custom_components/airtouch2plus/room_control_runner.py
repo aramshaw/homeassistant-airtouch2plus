@@ -31,6 +31,7 @@ from .room_control import (
     Snapshot,
     Zone,
     ZoneState,
+    _aircon_pause,
     supervise,
     tick,
 )
@@ -46,7 +47,6 @@ PAUSE_REASONS = frozenset({
     Reason.AIRCON_OFF, Reason.DISCONNECTED, Reason.MODE_NOT_SERVED,
     Reason.ZONE_OFF, Reason.SENSOR_STALE,
 })
-_AIRCON_PAUSES = frozenset({Reason.AIRCON_OFF, Reason.DISCONNECTED, Reason.MODE_NOT_SERVED})
 
 # Everything else (auto before it picks a side, dry, fan) is not served.
 _MODES = {AcMode.COOL: Mode.COOL, AcMode.AUTO_COOL: Mode.COOL,
@@ -121,9 +121,8 @@ class RoomControlRunner:
         return remove
 
     def set_enabled(self, enabled: bool) -> None:
-        """Switching on takes the aircon's set-point as the baseline."""
-        if enabled and not self.enabled:
-            self.baseline = self._current_setpoint()
+        """Switching on keeps the aircon's set-point as the baseline: while
+        off, the baseline follows the set-point (see `_supervise`)."""
         self.enabled = enabled
         self.tick()
 
@@ -186,10 +185,10 @@ class RoomControlRunner:
     def _status(self, snapshot: Snapshot) -> tuple[str, Reason | None]:
         if not self.enabled:
             return OFF, None
+        aircon_pause = _aircon_pause(snapshot.aircon)
+        if aircon_pause is not None:
+            return PAUSED, aircon_pause
         reasons = {advice.reason for advice in self.zones.values()}
-        aircon_pause = reasons & _AIRCON_PAUSES
-        if aircon_pause:
-            return PAUSED, next(iter(aircon_pause))
         if not any(advice.status == ADVISORY for advice in self.zones.values()):
             return PAUSED, next(iter(reasons)) if len(reasons) == 1 else Reason.NO_ROOMS
         return ADVISORY, None

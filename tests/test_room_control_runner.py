@@ -313,6 +313,22 @@ def test_the_aircon_off_pauses_room_control_and_holds_the_set_point(tracker):
     assert setpoint.extra_state_attributes["reason"] == "aircon_off"
 
 
+def test_with_no_zone_mapped_the_status_gives_the_aircon_reason(tracker):
+    sys = make_system(zones={}, power=AcPower.OFF)
+
+    sys.runner.set_enabled(True)
+
+    assert (sys.runner.status, sys.runner.reason.value) == ("paused", "aircon_off")
+
+
+def test_with_no_zone_mapped_room_control_is_paused_with_no_rooms(tracker):
+    sys = make_system(zones={})
+
+    sys.runner.set_enabled(True)
+
+    assert (sys.runner.status, sys.runner.reason.value) == ("paused", "no_rooms")
+
+
 def test_room_control_reads_advisory_when_switched_on(tracker):
     sys = make_system()
 
@@ -366,6 +382,23 @@ def test_the_baseline_is_the_set_point_when_room_control_is_switched_on(tracker)
     sys.runner.set_enabled(True)
 
     assert sys.runner.baseline == 26
+
+
+def test_switching_on_takes_the_set_point_even_when_it_matches_a_suggestion(tracker):
+    sys = make_system(set_point=24.0)
+    sys.client.groups_by_id[1].status.damp = 100
+    sys.states.set(ROOM_A, 25.0)
+    sys.runner.tick()
+    sys.clock.now += 1200
+    sys.states.set(ROOM_A, 25.0)
+    sys.runner.tick()
+    assert sys.runner.setpoint.suggested == 23  # suggested with the switch off
+
+    sys.client.aircons_by_id[0].status.set_point = 23.0
+    sys.runner.tick()
+    sys.runner.set_enabled(True)
+
+    assert sys.runner.baseline == 23
 
 
 def test_a_manual_set_point_change_becomes_the_new_baseline(tracker):
