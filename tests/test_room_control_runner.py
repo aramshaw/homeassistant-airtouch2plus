@@ -370,6 +370,89 @@ def test_the_suggested_set_point_follows_the_supervisor(tracker):
     assert setpoint.extra_state_attributes["reason"] == "room_short"
 
 
+def test_an_unapplied_set_point_suggestion_stays_across_ticks(tracker):
+    """Nothing is applied in advisory mode, so the suggestion must not drop
+    back to the current set-point while the room stays short."""
+    sys = make_system()
+    _short_room(sys)
+
+    seen = []
+    for _ in range(5):
+        sys.clock.now += 60
+        sys.states.set(ROOM_A, 25.0)
+        sys.runner.tick()
+        seen.append((sys.runner.setpoint.suggested, sys.runner.setpoint.change,
+                     sys.runner.setpoint.reason.value))
+
+    assert seen == [(23, True, "room_short")] * 5
+
+
+def _apply_suggestion_later(sys):
+    """Suggest 23, then the user sets 23 a few minutes later."""
+    _short_room(sys)
+    for _ in range(3):
+        sys.clock.now += 60
+        sys.states.set(ROOM_A, 25.0)
+        sys.runner.tick()
+    sys.client.aircons_by_id[0].status.set_point = 23.0
+    sys.clock.now += 60
+    sys.states.set(ROOM_A, 25.0)
+    sys.runner.tick()
+
+
+def test_applying_a_suggested_set_point_later_keeps_the_baseline(tracker):
+    sys = make_system(set_point=24.0)
+
+    _apply_suggestion_later(sys)
+
+    assert sys.runner.baseline == 24
+
+
+def test_applying_a_suggested_set_point_restarts_the_wait(tracker):
+    """Once applied, the next move waits a full short time from the change,
+    as it would if room control had made it."""
+    sys = make_system(set_point=24.0)
+    _apply_suggestion_later(sys)
+
+    sys.clock.now += 1200 - 4 * 60  # short time since the suggestion, not since it was applied
+    sys.states.set(ROOM_A, 25.0)
+    sys.runner.tick()
+
+    assert (sys.runner.setpoint.suggested, sys.runner.setpoint.change) == (23, False)
+
+
+# Availability of the advisory sensors
+
+
+def test_the_suggested_damper_is_unavailable_until_the_first_tick(tracker):
+    sys = make_system()
+    damper = sensor_platform.RoomControlSuggestedDamper(sys.runner, sys.client.groups_by_id[1])
+    assert damper.available is False
+
+    sys.runner.tick()
+
+    assert damper.available is True
+
+
+def test_the_suggested_set_point_is_unavailable_until_the_first_tick(tracker):
+    sys = make_system()
+    setpoint = sensor_platform.RoomControlSuggestedSetpoint(sys.runner)
+    assert setpoint.available is False
+
+    sys.runner.tick()
+
+    assert setpoint.available is True
+
+
+def test_the_suggested_set_point_is_unavailable_without_a_set_point(tracker):
+    sys = make_system()
+    sys.client.aircons_by_id[0].status.set_point = None
+
+    sys.runner.tick()
+
+    assert sensor_platform.RoomControlSuggestedSetpoint(sys.runner).available is False
+
+
 # Baseline
 
 
@@ -621,6 +704,29 @@ def test_setup_starts_room_control_from_the_entry_options(tracker, monkeypatch):
     assert isinstance(entry.runtime_data, RoomControlRunner)
     assert [ids for ids, _ in tracker.state_listeners] == [[ROOM_A]]
     assert len(tracker.timers) == 1
+
+
+def test_a_failed_setup_leaves_no_room_control_timer_or_listener(tracker, monkeypatch):
+    async def forward(entry, platforms):
+        pass
+
+    def fail(listener):
+        raise RuntimeError("setup failed late")
+
+    monkeypatch.setattr(integration, "At2PlusClient", SetupClient)
+    monkeypatch.setattr(integration, "migrate_zone_devices", lambda *args: None)
+    hass = SimpleNamespace(data={}, config_entries=SimpleNamespace(async_forward_entry_setups=forward))
+    entry = SimpleNamespace(
+        entry_id="e1", data={"host": "192.0.2.1"},
+        options={"zones": {"1": {"sensor": ROOM_A, "target": 21.5}}},
+        add_update_listener=fail, async_on_unload=lambda func: None,
+    )
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(integration.async_setup_entry(hass, entry))
+
+    live = len(tracker.timers) + len(tracker.state_listeners) - len(tracker.unsubscribed)
+    assert live == 0
 
 
 def test_unloading_the_entry_stops_the_timer_and_the_listeners(tracker):
