@@ -203,6 +203,15 @@ def test_reopening_shows_the_saved_zone_values():
     assert shown(schema["Group 2 target"]) == ZoneSettings().target  # never saved
 
 
+def test_a_saved_sensor_is_suggested_not_defaulted_so_it_can_be_cleared():
+    # A default would be filled back in when the field is left empty on save.
+    schema = form_fields(run(options_flow(SAVED).async_step_init()))
+
+    for label in ("Lounge sensor", "Study sensor", "Group 2 sensor"):
+        assert schema[label].default is config_flow.vol.UNDEFINED, label
+    assert schema["Lounge sensor"].description["suggested_value"] == "sensor.made_up_lounge_temperature"
+
+
 def test_reopening_shows_the_saved_tuning_values():
     flow = options_flow(SAVED)
     run(flow.async_step_init())
@@ -221,9 +230,6 @@ def test_empty_options_give_the_module_defaults():
     settings = config_from_options({})
 
     assert settings == Settings()
-    assert settings.config == Config()
-    assert settings.zones == {}
-    assert settings.controlled_zones == {}
 
 
 def test_partial_options_fill_the_rest_from_the_defaults():
