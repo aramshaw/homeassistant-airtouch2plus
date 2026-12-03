@@ -114,12 +114,13 @@ def test_the_fallback_name_is_group_and_the_id():
 
 def test_the_group_fallback_is_written_once_in_the_integration():
     # The bundled library has its own copy; it can't import the integration.
-    copies = [
-        path.name
+    # Count occurrences, not files: a second copy inside const.py must fail too.
+    pattern = re.compile(r"""f["']Group \{""")
+    copies = {
+        path.name: len(pattern.findall(path.read_text(encoding="utf-8")))
         for path in PACKAGE.glob("*.py")
-        if re.search(r"""f["']Group \{""", path.read_text(encoding="utf-8"))
-    ]
-    assert copies == ["const.py"]
+    }
+    assert {name: n for name, n in copies.items() if n} == {"const.py": 1}
 
 
 def test_the_status_sensor_keys_its_zones_by_the_shared_name():
