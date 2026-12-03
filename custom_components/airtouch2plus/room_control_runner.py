@@ -166,19 +166,29 @@ class RoomControlRunner:
         current = self._current_setpoint()
         if current is None:
             return None
+        changed = self._last_setpoint is not None and current != self._last_setpoint
+        applied = (
+            changed and self.setpoint is not None and self.setpoint.change
+            and current == self.setpoint.suggested
+        )
         if not self.enabled or self.baseline is None:
             self.baseline = current
-        elif (
-            self._last_setpoint is not None
-            and current != self._last_setpoint
-            and (self.setpoint is None or current != self.setpoint.suggested)
-        ):
+        elif changed and not applied:
             # Changed, and not to what the logic suggested: a manual change.
             self.baseline = current
+        if applied:
+            # The suggestion was applied: restart the timers, as a move does.
+            self._setpoint_state = SetpointState()
         self._last_setpoint = current
 
-        rec, self._setpoint_state = supervise(
+        rec, state = supervise(
             snapshot, current, self.baseline, self._setpoint_state, self.settings.config)
+        # A suggested move restarts the supervisor's timers because it expects
+        # the move to be applied. Nothing is applied in advisory mode, so keep
+        # the timers running: the suggestion stays until it is applied or no
+        # longer holds.
+        if rec.setpoint is None:
+            self._setpoint_state = state
         suggested = current if rec.setpoint is None else rec.setpoint
         return SetpointAdvice(current, suggested, rec.setpoint is not None, rec.reason)
 

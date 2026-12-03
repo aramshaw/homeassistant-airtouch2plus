@@ -68,7 +68,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Room control, advisory only: it sends nothing to the aircon (#23).
         entry.runtime_data = RoomControlRunner(hass, client, config_from_options(entry.options))
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-        entry.runtime_data.start()
         # Saved options take effect by reloading the entry (#22).
         entry.async_on_unload(entry.add_update_listener(_async_options_updated))
         # Zones now sit on the aircon device: keep their rooms, drop the old
@@ -81,6 +80,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
         except Exception:
             _LOGGER.exception("Could not move AirTouch zones onto the aircon device")
+        # Last, so a failed setup leaves no room control timer or listener.
+        entry.runtime_data.start()
     except BaseException:
         # Incomplete setup (including a timeout) must not leave TCP tasks or
         # sockets behind when Home Assistant retries the config entry.
