@@ -4,6 +4,8 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
 ### Added
 - **The integration's Configure button opens room control settings** (#22). Before, there was nowhere to set them. Now the first screen picks a room temperature sensor and a target for each zone, by zone name, and the second sets the tuning and how long a manual change wins. A zone with no sensor isn't controlled. Saving applies the settings without a restart. Room control doesn't act on them yet.
 
