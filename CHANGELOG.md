@@ -7,6 +7,9 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 ### Added
 - **Room control shows what it would do, without touching the aircon** (#23). Before, the room control settings had no visible effect. Now the aircon device has a Room control switch (off on a fresh install, kept across restarts), a `<zone> suggested damper` sensor for each zone with a room sensor, a Suggested set-point sensor and a Room control status sensor (off, advisory or paused, with the reason in its attributes). The suggestions update every minute and when a room sensor changes, whether the switch is on or off, so you can compare them with your own settings. Nothing is sent to the aircon: dampers and the set-point only change when you change them.
 
+### Fixed
+- **Zone names now arrive even if the first request for them is lost** (#31). If the connection dropped just as the names were asked for, or the controller never replied, the zones kept their default names ("Group 1") until Home Assistant restarted, and the log showed an unhandled error. Now the request is repeated on a later zone status, at most every 30 seconds, until the names arrive.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added
