@@ -14,6 +14,7 @@ AC9 "gate passes" -> the gate itself
 Plus a multi-tick scenario: a warm room in cool settles without chattering.
 """
 import ast
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -437,7 +438,7 @@ LOW = rc._lowest(CONFIG)
 
 
 def supervise_for(zones_at, *, seconds, setpoint, baseline, aircon=COOL_ON, state=None, start=0.0,
-                  apply=False, interval=60.0):
+                  apply=False, interval=60.0, config=CONFIG):
     """Tick the supervisor every `interval` seconds. `zones_at(now)` gives the zones.
     With `apply`, a recommended set-point becomes the next tick's set-point.
     Returns (list of (now, recommendation), final state, final set-point)."""
@@ -447,7 +448,7 @@ def supervise_for(zones_at, *, seconds, setpoint, baseline, aircon=COOL_ON, stat
     for i in range(n + 1):
         now = start + i * interval
         snapshot = Snapshot(now=now, aircon=aircon, zones=tuple(zones_at(now)), other_dampers=(100,))
-        rec, state = supervise(snapshot, setpoint, baseline, state, CONFIG)
+        rec, state = supervise(snapshot, setpoint, baseline, state, config)
         out.append((now, rec))
         if apply and rec.setpoint is not None:
             setpoint = rec.setpoint
@@ -562,6 +563,16 @@ def test_all_satisfied_steps_back_towards_baseline_and_stops():
     assert out[-1][1].reason is Reason.AT_BASELINE
 
 
+@pytest.mark.parametrize("setpoint, expected", [(23, 22), (21, 22)])
+def test_step_back_never_overshoots_baseline_with_a_bigger_step(setpoint, expected):
+    # A two-degree step with a one-degree gap: land on baseline, not past it.
+    wide = replace(CONFIG, setpoint_step=2)
+    out, _, _ = supervise_for(
+        lambda n: [happy_cool(n)], seconds=SATISFIED_TIME, setpoint=setpoint, baseline=22, config=wide
+    )
+    assert moves(out) == [(SATISFIED_TIME, expected)]
+
+
 def test_all_satisfied_steps_back_down_in_heat_too():
     def zones(n):
         return [zone(damper=LOW, temperature=20.9, target=21.0, now=n)]
@@ -580,6 +591,16 @@ def test_past_target_the_comfortable_way_counts_as_satisfied():
     out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24)
     assert moves(out) == [(SATISFIED_TIME, 23)]
     assert out[-1][1].reason is Reason.SATISFIED
+
+
+def test_satisfied_timer_restarts_when_a_room_leaves_satisfied():
+    def zones(n):
+        # Satisfied for 19 minutes, one tick out of band, then satisfied again.
+        out_of_band = n == SATISFIED_TIME
+        return [zone(damper=LOW, temperature=25.0, target=22.0, now=n)] if out_of_band else [happy_cool(n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 2 + 60, setpoint=22, baseline=24)
+    assert moves(out) == [(SATISFIED_TIME + 60 + SATISFIED_TIME, 23)]
 
 
 def test_damper_just_above_minimum_still_counts_as_near():
@@ -772,6 +793,22 @@ def test_no_usable_rooms_means_no_change_and_no_step_back():
     out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24)
     assert moves(out) == []
     assert out[-1][1].reason is Reason.NO_ROOMS
+
+
+@pytest.mark.parametrize(
+    "maker, setpoint, spell",
+    [(happy_cool, 22, SATISFIED_TIME), (short_cool, 24, SHORT_TIME)],
+)
+def test_no_usable_rooms_clears_the_timers(maker, setpoint, spell):
+    def zones(n):
+        gap = n == spell  # one tick with no usable room
+        if gap:
+            return [zone(damper=LOW, temperature=22.0, target=22.0, reported_at=n - 5000, now=n)]
+        return [maker(n)]
+
+    out, _, _ = supervise_for(zones, seconds=spell * 2 + 60, setpoint=setpoint, baseline=24)
+    assert out[int(spell // 60)][1].reason is Reason.NO_ROOMS
+    assert moves(out) == [(spell + 60 + spell, setpoint + (1 if maker is happy_cool else -1))]
 
 
 # S7
