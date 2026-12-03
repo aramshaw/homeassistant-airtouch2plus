@@ -19,11 +19,16 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .const import DOMAIN
+from .room_control import config_from_options
+from .room_control_runner import RoomControlRunner
 from .zone_migration import migrate_zone_devices
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.CLIMATE, Platform.FAN, Platform.NUMBER, Platform.SELECT, Platform.SENSOR]
+PLATFORMS: list[Platform] = [
+    Platform.BINARY_SENSOR, Platform.CLIMATE, Platform.FAN, Platform.NUMBER, Platform.SELECT,
+    Platform.SENSOR, Platform.SWITCH,
+]
 
 # How long setup waits for each aircon's capabilities (model name, modes, fan
 # speeds) before loading the platforms without them (#15).
@@ -60,6 +65,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ConfigEntryNotReady("No AC units were found")
         await _wait_for_abilities(client)
         hass.data[DOMAIN][entry.entry_id] = client
+        # Room control, advisory only: it sends nothing to the aircon (#23).
+        entry.runtime_data = RoomControlRunner(hass, client, config_from_options(entry.options))
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         # Saved options take effect by reloading the entry (#22).
         entry.async_on_unload(entry.add_update_listener(_async_options_updated))
@@ -73,6 +80,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
         except Exception:
             _LOGGER.exception("Could not move AirTouch zones onto the aircon device")
+        # Last, so a failed setup leaves no room control timer or listener.
+        entry.runtime_data.start()
     except BaseException:
         # Incomplete setup (including a timeout) must not leave TCP tasks or
         # sockets behind when Home Assistant retries the config entry.
@@ -92,6 +101,7 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        entry.runtime_data.stop()
         client: At2PlusClient = hass.data[DOMAIN].pop(entry.entry_id)
         await client.stop()
 

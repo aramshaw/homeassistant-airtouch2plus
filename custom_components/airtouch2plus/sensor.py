@@ -12,13 +12,14 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfTemperature, UnitOfTime
+from homeassistant.const import PERCENTAGE, UnitOfTemperature, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 
 from .const import DOMAIN
+from .room_control_runner import RoomControlRunner
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,6 +36,18 @@ async def async_setup_entry(
     """
     client: At2PlusClient = hass.data[DOMAIN][config_entry.entry_id]
     async_add_entities([AirTouchConnectionUptime(client)])
+    # Room control's advisory sensors (#23). Options changes reload the entry,
+    # so the controlled zones are fixed here.
+    runner: RoomControlRunner = config_entry.runtime_data
+    async_add_entities([
+        RoomControlSuggestedSetpoint(runner),
+        RoomControlStatus(runner),
+        *(
+            RoomControlSuggestedDamper(runner, client.groups_by_id[zone_id])
+            for zone_id in runner.settings.controlled_zones
+            if zone_id in client.groups_by_id
+        ),
+    ])
     added: set[int] = set()
 
     @callback
@@ -129,3 +142,128 @@ class AirTouchConnectionUptime(SensorEntity):
     @callback
     def _refresh_uptime(self, _now: object) -> None:
         self.async_write_ha_state()
+
+
+class _RoomControlSensor(SensorEntity):
+    """Shows what room control would do (#23). Computed whether the Room
+    control switch is on or off, to compare with manual settings."""
+
+    _attr_should_poll = False
+
+    def __init__(self, runner: RoomControlRunner) -> None:
+        self._runner = runner
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(identifiers={(DOMAIN, f"at2plus_ac_{self._runner.ac_id}")})
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(self._runner.add_listener(self.async_write_ha_state))
+
+
+class RoomControlSuggestedDamper(_RoomControlSensor):
+    """The damper room control suggests for a zone, or its current damper
+    when it suggests no change."""
+
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_icon = "mdi:valve"
+
+    def __init__(self, runner: RoomControlRunner, group) -> None:
+        super().__init__(runner)
+        self._group = group
+        self._zone_id = group.status.id
+        self._attr_unique_id = f"at2plus_group_{self._zone_id}_room_control_damper"
+
+    @property
+    def name(self) -> str:
+        return f"{_zone_name(self._group)} suggested damper"
+
+    @property
+    def available(self) -> bool:
+        return self._zone_id in self._runner.zones
+
+    @property
+    def native_value(self) -> int | None:
+        advice = self._runner.zones.get(self._zone_id)
+        return None if advice is None else advice.suggested
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        advice = self._runner.zones.get(self._zone_id)
+        return None if advice is None else _zone_attributes(advice)
+
+
+class RoomControlSuggestedSetpoint(_RoomControlSensor):
+    """The set-point room control suggests, or the current one when it
+    suggests no change."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Suggested set-point"
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+
+    def __init__(self, runner: RoomControlRunner) -> None:
+        super().__init__(runner)
+        self._attr_unique_id = f"at2plus_ac_{runner.ac_id}_room_control_setpoint"
+
+    @property
+    def available(self) -> bool:
+        return self._runner.setpoint is not None
+
+    @property
+    def native_value(self) -> int | None:
+        advice = self._runner.setpoint
+        return None if advice is None else advice.suggested
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        advice = self._runner.setpoint
+        if advice is None:
+            return None
+        return {
+            "reason": advice.reason.value,
+            "change_suggested": advice.change,
+            "baseline": self._runner.baseline,
+        }
+
+
+class RoomControlStatus(_RoomControlSensor):
+    """off, advisory or paused, with the reason when paused and each zone's
+    advice in the attributes."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Room control status"
+    _attr_icon = "mdi:home-thermometer-outline"
+
+    def __init__(self, runner: RoomControlRunner) -> None:
+        super().__init__(runner)
+        self._attr_unique_id = f"at2plus_ac_{runner.ac_id}_room_control_status"
+
+    @property
+    def native_value(self) -> str:
+        return self._runner.status
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        groups = self._runner.client.groups_by_id
+        return {
+            "reason": None if self._runner.reason is None else self._runner.reason.value,
+            "zones": {
+                _zone_name(groups[zone_id]): _zone_attributes(advice)
+                for zone_id, advice in self._runner.zones.items()
+            },
+        }
+
+
+def _zone_name(group) -> str:
+    return group.name if group.name is not None else f"Group {group.status.id}"
+
+
+def _zone_attributes(advice) -> dict:
+    return {
+        "status": advice.status,
+        "reason": advice.reason.value,
+        "change_suggested": advice.change,
+        "suggested_damper": advice.suggested,
+        "current_damper": advice.current,
+    }

@@ -4,6 +4,9 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Added
+- **Room control shows what it would do, without touching the aircon** (#23). Before, the room control settings had no visible effect. Now the aircon device has a Room control switch (off on a fresh install, kept across restarts), a `<zone> suggested damper` sensor for each zone with a room sensor, a Suggested set-point sensor and a Room control status sensor (off, advisory or paused, with the reason in its attributes). The suggestions update every minute and when a room sensor changes, whether the switch is on or off, so you can compare them with your own settings. Nothing is sent to the aircon: dampers and the set-point only change when you change them.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added

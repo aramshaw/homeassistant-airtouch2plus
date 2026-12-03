@@ -272,13 +272,17 @@ def supervise(
     baseline: int,
     state: SetpointState = SetpointState(),
     config: Config = Config(),
+    *,
+    restart_timers: bool = True,
 ) -> tuple[SetpointRecommendation, SetpointState]:
     """Run one set-point step. `setpoint` is the aircon's current set-point and
     `baseline` the one Auto started from (or the last manual change).
 
     Rooms that are off or have a stale sensor are ignored. The caller applies a
     recommendation and passes the aircon's set-point on the next call; a move
-    restarts the timers, so an unechoed move is not repeated early.
+    restarts the timers, so an unechoed move is not repeated early. A caller
+    that only shows the move passes `restart_timers=False`: the timers keep
+    running, and it restarts them itself when the move is applied.
     """
     now = snapshot.now
     pause = _aircon_pause(snapshot.aircon)
@@ -315,7 +319,7 @@ def supervise(
             moved = target > setpoint
         if not moved:
             return SetpointRecommendation(None, Reason.AT_LIMIT), carried
-        return _moved(target, Reason.ROOM_SHORT, rooms, now)
+        return _moved(target, Reason.ROOM_SHORT, rooms, now, carried, restart_timers)
 
     if satisfied_since is not None and now - satisfied_since >= config.satisfied_time:
         if setpoint == baseline:
@@ -324,15 +328,19 @@ def supervise(
             target = max(baseline, setpoint - config.setpoint_step)
         else:
             target = min(baseline, setpoint + config.setpoint_step)
-        return _moved(target, Reason.SATISFIED, rooms, now)
+        return _moved(target, Reason.SATISFIED, rooms, now, carried, restart_timers)
 
     return SetpointRecommendation(None, Reason.HOLDING), carried
 
 
 def _moved(
-    target: int, reason: Reason, rooms: list[Zone], now: float
+    target: int, reason: Reason, rooms: list[Zone], now: float,
+    carried: SetpointState, restart_timers: bool,
 ) -> tuple[SetpointRecommendation, SetpointState]:
-    """A move restarts every timer that is still running."""
+    """A move restarts every timer that is still running, unless the caller
+    only shows it (`restart_timers` False): then the timers carry on."""
+    if not restart_timers:
+        return SetpointRecommendation(target, reason), carried
     return SetpointRecommendation(target, reason), SetpointState(
         short_since={z.zone_id: now for z in rooms}, satisfied_since=now
     )
