@@ -238,10 +238,13 @@ def tick(
             continue
 
         kp, ki = _gains(snapshot.aircon.mode, config)
+        lowest = _lowest(config)
         unclamped = integral + kp * error
-        saturated = (error > 0 and unclamped >= 100) or (error < 0 and unclamped <= config.zone_min)
+        saturated = (error > 0 and unclamped >= 100) or (error < 0 and unclamped <= lowest)
         if not saturated:
             integral += ki * error * dt
+        # Never past what the output can reach, even by one tick's worth.
+        integral = min(100.0, max(float(lowest), integral))
         target = _quantise(integral + kp * error, config)
         new_state[zone.zone_id] = replace(zs, integral=integral, last_tick=now)
 

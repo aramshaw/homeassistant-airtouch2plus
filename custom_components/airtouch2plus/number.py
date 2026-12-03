@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .const import DOMAIN, zone_name
 
 
 async def async_setup_entry(
@@ -47,8 +47,7 @@ class AirTouch2PlusZoneDamper(NumberEntity):
 
     @property
     def name(self) -> str:
-        zone = self._group.name if self._group.name is not None else f"Group {self._group.status.id}"
-        return f"{zone} Damper"
+        return f"{zone_name(self._group)} Damper"
 
     @property
     def device_info(self) -> DeviceInfo:

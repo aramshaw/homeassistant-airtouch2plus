@@ -18,7 +18,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import DOMAIN
+from .const import DOMAIN, zone_name
 from .room_control_runner import RoomControlRunner
 
 _LOGGER = logging.getLogger(__name__)
@@ -176,7 +176,7 @@ class RoomControlSuggestedDamper(_RoomControlSensor):
 
     @property
     def name(self) -> str:
-        return f"{_zone_name(self._group)} suggested damper"
+        return f"{zone_name(self._group)} suggested damper"
 
     @property
     def available(self) -> bool:
@@ -249,14 +249,10 @@ class RoomControlStatus(_RoomControlSensor):
         return {
             "reason": None if self._runner.reason is None else self._runner.reason.value,
             "zones": {
-                _zone_name(groups[zone_id]): _zone_attributes(advice)
+                zone_name(groups[zone_id]): _zone_attributes(advice)
                 for zone_id, advice in self._runner.zones.items()
             },
         }
-
-
-def _zone_name(group) -> str:
-    return group.name if group.name is not None else f"Group {group.status.id}"
 
 
 def _zone_attributes(advice) -> dict:
