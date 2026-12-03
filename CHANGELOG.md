@@ -4,11 +4,13 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Added
+- **Room control shows what it would do, without touching the aircon** (#23). Before, the room control settings had no visible effect. Now the aircon device has a Room control switch (off on a fresh install, kept across restarts), a `<zone> suggested damper` sensor for each zone with a room sensor, a Suggested set-point sensor and a Room control status sensor (off, advisory or paused, with the reason in its attributes). The suggestions update every minute and when a room sensor changes, whether the switch is on or off, so you can compare them with your own settings. Nothing is sent to the aircon: dampers and the set-point only change when you change them.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added
 - **The integration's Configure button opens room control settings** (#22). Before, there was nowhere to set them. Now the first screen picks a room temperature sensor and a target for each zone, by zone name, and the second sets the tuning and how long a manual change wins. A zone with no sensor isn't controlled. Saving applies the settings without a restart. Room control doesn't act on them yet.
-- **Room control shows what it would do, without touching the aircon** (#23). Before, the room control settings had no visible effect. Now the aircon device has a Room control switch (off on a fresh install, kept across restarts), a `<zone> suggested damper` sensor for each zone with a room sensor, a Suggested set-point sensor and a Room control status sensor (off, advisory or paused, with the reason in its attributes). The suggestions update every minute and when a room sensor changes, whether the switch is on or off, so you can compare them with your own settings. Nothing is sent to the aircon: dampers and the set-point only change when you change them.
 
 ### Changed
 - **The aircon's current temperature now shows in tenths of a degree** (#14). It was rounded to whole degrees, so 23.7 °C read as 24. The set-point still moves in whole degrees. The climate entity also moves to Home Assistant's `native_` temperature properties, which stop the deprecation warning on 2026.11 and keep it working in 2027.11. Home Assistant 2026.11.0 or later is now required.
