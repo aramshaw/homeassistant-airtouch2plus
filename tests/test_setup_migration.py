@@ -50,6 +50,14 @@ class FakeClient:
         pass
 
 
+def _entry():
+    """A config entry that accepts the options update listener (#22)."""
+    return SimpleNamespace(
+        entry_id="e1", data={"host": "192.0.2.1"}, options={},
+        add_update_listener=lambda listener: None, async_on_unload=lambda func: None,
+    )
+
+
 def test_setup_migrates_zone_devices_after_platforms_load(monkeypatch):
     calls = []
 
@@ -62,7 +70,7 @@ def test_setup_migrates_zone_devices_after_platforms_load(monkeypatch):
     monkeypatch.setattr(integration, "At2PlusClient", FakeClient)
     monkeypatch.setattr(integration, "migrate_zone_devices", migrate)
     hass = SimpleNamespace(data={}, config_entries=SimpleNamespace(async_forward_entry_setups=forward))
-    entry = SimpleNamespace(entry_id="e1", data={"host": "192.0.2.1"})
+    entry = _entry()
 
     assert asyncio.run(integration.async_setup_entry(hass, entry)) is True
     assert calls == ["platforms", ("migrate", [0, 1, 2])]
@@ -82,7 +90,7 @@ def test_a_failed_migration_does_not_stop_the_integration(monkeypatch):
     monkeypatch.setattr(integration, "At2PlusClient", FakeClient)
     monkeypatch.setattr(integration, "migrate_zone_devices", migrate)
     hass = SimpleNamespace(data={}, config_entries=SimpleNamespace(async_forward_entry_setups=forward))
-    entry = SimpleNamespace(entry_id="e1", data={"host": "192.0.2.1"})
+    entry = _entry()
 
     assert asyncio.run(integration.async_setup_entry(hass, entry)) is True
     assert "e1" in hass.data["airtouch2plus"]
@@ -100,7 +108,7 @@ def _setup_recording_device_names(monkeypatch, client_class):
     monkeypatch.setattr(integration, "At2PlusClient", client_class)
     monkeypatch.setattr(integration, "migrate_zone_devices", lambda *args: None)
     hass = SimpleNamespace(data={}, config_entries=SimpleNamespace(async_forward_entry_setups=forward))
-    entry = SimpleNamespace(entry_id="e1", data={"host": "192.0.2.1"})
+    entry = _entry()
 
     async def run():
         # Guard against a hang: setup must finish on its own.
