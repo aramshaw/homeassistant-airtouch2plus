@@ -14,7 +14,10 @@ AC8 "options screen lists every zone on the real system" -> MANUAL
 AC9 "gate passes" -> the gate itself
 """
 import asyncio
+import json
+import os
 from dataclasses import fields, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import custom_components.airtouch2plus as integration
@@ -44,9 +47,9 @@ def group(zone_id, name):
 GROUPS = {0: group(0, "Lounge"), 1: group(1, "Study"), 2: group(2, None)}
 
 
-def options_flow(options=None, loaded=True):
+def options_flow(options=None, loaded=True, groups=GROUPS):
     entry = SimpleNamespace(entry_id="e1", data={"host": "192.0.2.1"}, options=options or {})
-    clients = {"e1": SimpleNamespace(groups_by_id=GROUPS)} if loaded else {}
+    clients = {"e1": SimpleNamespace(groups_by_id=groups)} if loaded else {}
     hass = SimpleNamespace(
         data={DOMAIN: clients},
         config_entries=SimpleNamespace(
@@ -101,6 +104,24 @@ def test_configure_opens_the_zones_step_listing_every_zone_by_name():
         "Study sensor", "Study target",
         "Group 2 sensor", "Group 2 target",
     }
+
+
+def test_two_zones_with_the_same_name_keep_separate_settings():
+    flow = options_flow(groups={3: group(3, "Bedroom"), 4: group(4, "Bedroom")})
+    form = run(flow.async_step_init())
+    assert len(form_fields(form)) == 4  # neither zone's fields overwrite the other's
+
+    run(flow.async_step_zones({"Bedroom (3) target": 20.0, "Bedroom (4) target": 24.0}))
+    options = run(flow.async_step_tuning(tuning_input()))["data"]
+
+    assert config_from_options(options).zones == {3: ZoneSettings(None, 20.0), 4: ZoneSettings(None, 24.0)}
+
+
+def test_every_tuning_setting_has_a_label():
+    component = Path(config_flow.__file__).parent
+    for name in ("strings.json", os.path.join("translations", "en.json")):
+        labels = json.loads((component / name).read_text(encoding="utf-8"))
+        assert set(labels["options"]["step"]["tuning"]["data"]) == TUNING_KEYS, name
 
 
 def test_zone_fields_pick_a_temperature_sensor_and_a_target():
