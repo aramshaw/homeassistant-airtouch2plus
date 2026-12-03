@@ -61,6 +61,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await _wait_for_abilities(client)
         hass.data[DOMAIN][entry.entry_id] = client
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        # Saved options take effect by reloading the entry (#22).
+        entry.async_on_unload(entry.add_update_listener(_async_options_updated))
         # Zones now sit on the aircon device: keep their rooms, drop the old
         # per-zone devices (#11). Runs after the platforms have registered them.
         # Housekeeping only, so a failure is logged, not fatal.
@@ -80,6 +82,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise
 
     return True
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Apply saved options without restarting Home Assistant."""
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

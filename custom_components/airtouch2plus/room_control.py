@@ -11,10 +11,12 @@ proportional term only.
 `supervise` is the outer loop (#21). When dampers alone can't bring a room to
 target, it recommends moving the aircon's set-point a whole degree at a time,
 within a band around a baseline the caller supplies.
+
+`config_from_options` reads the options screen's values (#22).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from math import ceil
 from typing import Mapping
@@ -149,6 +151,57 @@ class SetpointRecommendation:
 
 SETPOINT_MIN = 10  # the aircon's limits (AcControl)
 SETPOINT_MAX = 35
+
+# Keys in the config entry's options (#22). Tuning values are stored under
+# Config's field names. Defined here, beside the parser, and re-exported by
+# const.py: this module can't import the package.
+CONF_ZONES = "zones"  # {"<zone id>": {CONF_SENSOR: entity id, CONF_TARGET: °C}}
+CONF_SENSOR = "sensor"
+CONF_TARGET = "target"
+CONF_MANUAL_HOLD = "manual_hold"  # minutes
+
+
+@dataclass(frozen=True)
+class ZoneSettings:
+    """A zone's options. A zone with no sensor is not controlled."""
+
+    sensor: str | None = None
+    target: float = 22.0
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Everything the options screen sets. `manual_hold` is in seconds."""
+
+    config: Config = Config()
+    zones: Mapping[int, ZoneSettings] = field(default_factory=dict)
+    manual_hold: float = 3600.0  # how long a manual change wins over room control
+
+    @property
+    def controlled_zones(self) -> dict[int, ZoneSettings]:
+        return {zone_id: zone for zone_id, zone in self.zones.items() if zone.sensor}
+
+
+def config_from_options(options: Mapping) -> Settings:
+    """Build the settings from a config entry's options, with defaults for
+    anything missing. Zone ids are string keys in the stored options."""
+    defaults = Config()
+    tuning = {
+        f.name: type(getattr(defaults, f.name))(options[f.name])
+        for f in fields(Config)
+        if f.name in options
+    }
+    zones = {
+        int(zone_id): ZoneSettings(
+            sensor=values.get(CONF_SENSOR),
+            target=float(values.get(CONF_TARGET, ZoneSettings.target)),
+        )
+        for zone_id, values in options.get(CONF_ZONES, {}).items()
+    }
+    manual_hold = (
+        float(options[CONF_MANUAL_HOLD]) * 60 if CONF_MANUAL_HOLD in options else Settings.manual_hold
+    )
+    return Settings(config=replace(defaults, **tuning), zones=zones, manual_hold=manual_hold)
 
 
 def tick(

@@ -97,6 +97,95 @@ class ConfigEntryNotReady(Exception):
     pass
 
 
+class HomeAssistantError(Exception):
+    pass
+
+
+# voluptuous ships with Home Assistant, so it is stubbed with it. Markers keep
+# their key, default and description the way voluptuous does: `default` is a
+# factory, UNDEFINED when unset.
+UNDEFINED = object()
+
+
+class _Marker:
+    def __init__(self, schema, default=UNDEFINED, description=None):
+        self.schema = schema
+        self.default = default if default is UNDEFINED else (lambda: default)
+        self.description = description
+
+    def __str__(self):
+        return str(self.schema)
+
+    def __hash__(self):
+        return hash(self.schema)
+
+    def __eq__(self, other):
+        return self.schema == getattr(other, "schema", other)
+
+
+class Required(_Marker):
+    pass
+
+
+class Optional(_Marker):
+    pass
+
+
+class Schema:
+    def __init__(self, schema):
+        self.schema = schema
+
+    def __call__(self, data):
+        return data
+
+
+class _Flow:
+    """The FlowHandler methods the integration calls. Each returns the result
+    dict Home Assistant's flow manager would see."""
+
+    hass = None
+
+    def async_show_form(self, *, step_id, data_schema=None, errors=None, description_placeholders=None):
+        return {"type": "form", "step_id": step_id, "data_schema": data_schema,
+                "errors": errors, "description_placeholders": description_placeholders}
+
+    def async_abort(self, *, reason):
+        return {"type": "abort", "reason": reason}
+
+
+class ConfigFlow(_Flow):
+    def __init_subclass__(cls, domain=None, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls.domain = domain
+
+    def async_create_entry(self, *, title, data):
+        return {"type": "create_entry", "title": title, "data": data}
+
+
+class OptionsFlow(_Flow):
+    """`config_entry` is looked up from `handler` (the entry id), as in HA."""
+
+    handler = None
+
+    @property
+    def config_entry(self):
+        return self.hass.config_entries.async_get_known_entry(self.handler)
+
+    def async_create_entry(self, *, data, title=""):
+        """In an options flow, `data` becomes the entry's options."""
+        return {"type": "create_entry", "title": title, "data": data}
+
+
+class _Selector:
+    def __init__(self, config=None):
+        self.config = config or {}
+
+
+class NumberSelectorMode(enum.StrEnum):
+    BOX = "box"
+    SLIDER = "slider"
+
+
 def install() -> None:
     """Register the stand-ins, unless the real Home Assistant is importable."""
     try:
@@ -118,13 +207,21 @@ def install() -> None:
             NumberMode=NumberMode)
     _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (_Entity,), {}),
             SensorDeviceClass=SensorDeviceClass, SensorStateClass=SensorStateClass)
-    _module("homeassistant.config_entries", ConfigEntry=object)
+    _module("homeassistant.config_entries", ConfigEntry=object, ConfigFlow=ConfigFlow,
+            OptionsFlow=OptionsFlow)
     _module("homeassistant.const", ATTR_TEMPERATURE="temperature", CONF_HOST="host", PERCENTAGE="%",
             PRECISION_TENTHS=0.1, PRECISION_WHOLE=1.0, Platform=Platform,
             UnitOfTemperature=UnitOfTemperature, UnitOfTime=UnitOfTime)
     _module("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
-    _module("homeassistant.exceptions", ConfigEntryNotReady=ConfigEntryNotReady)
+    _module("homeassistant.data_entry_flow", FlowResult=dict)
+    _module("homeassistant.exceptions", ConfigEntryNotReady=ConfigEntryNotReady,
+            HomeAssistantError=HomeAssistantError)
     _module("homeassistant.helpers")
+    _module("homeassistant.helpers.selector",
+            EntitySelector=type("EntitySelector", (_Selector,), {}), EntitySelectorConfig=dict,
+            NumberSelector=type("NumberSelector", (_Selector,), {}), NumberSelectorConfig=dict,
+            NumberSelectorMode=NumberSelectorMode)
+    _module("voluptuous", Optional=Optional, Required=Required, Schema=Schema, UNDEFINED=UNDEFINED)
     _module("homeassistant.helpers.device_registry", async_get=lambda hass: None)
     _module("homeassistant.helpers.entity", DeviceInfo=dict)
     _module("homeassistant.helpers.entity_registry", async_get=lambda hass: None,

@@ -1,6 +1,7 @@
 """Config flow for airtouch2 integration."""
 from __future__ import annotations
 
+from collections import Counter
 import logging
 from typing import Any
 
@@ -9,15 +10,48 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_HOST
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+)
 
-from .const import DOMAIN
+from .const import CONF_MANUAL_HOLD, CONF_SENSOR, CONF_TARGET, CONF_ZONES, DOMAIN
+from .room_control import Settings, ZoneSettings, config_from_options
 
 _LOGGER = logging.getLogger(__name__)
 
 STEP_USER_DATA_SCHEMA = vol.Schema({vol.Required(CONF_HOST): str})
+
+# Options screen (#22): (min, max, step) per tuning value, in the units of
+# room_control.Config. Labels and units are in strings.json.
+TUNING_RANGES: dict[str, tuple[float, float, float | str]] = {
+    "kp_cool": (0, 100, "any"),
+    "ki_cool": (0, 1, "any"),
+    "kp_heat": (0, 100, "any"),
+    "ki_heat": (0, 1, "any"),
+    "deadband": (0, 3, 0.1),
+    "min_interval": (0, 3600, 1),
+    "step": (1, 25, 1),
+    "zone_min": (0, 100, 5),
+    "airflow_floor": (0, 1000, 5),
+    "stale_after": (60, 7200, 1),
+    "short_threshold": (0.1, 5, 0.1),
+    "short_time": (0, 7200, 1),
+    "satisfied_time": (0, 7200, 1),
+    "setpoint_step": (1, 5, 1),
+    "max_offset": (0, 10, 1),
+    CONF_MANUAL_HOLD: (0, 1440, 1),
+}
+TARGET_SELECTOR = NumberSelector(
+    NumberSelectorConfig(min=16, max=30, step=0.5, unit_of_measurement="°C", mode=NumberSelectorMode.BOX)
+)
+SENSOR_SELECTOR = EntitySelector(EntitySelectorConfig(domain="sensor", device_class="temperature"))
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
     """Validate the user input allows us to connect."""
@@ -69,6 +103,84 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors
         )
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> RoomControlOptionsFlow:
+        """The Configure button: room control settings (#22)."""
+        return RoomControlOptionsFlow()
+
+
+class RoomControlOptionsFlow(config_entries.OptionsFlow):
+    """Room control settings: a sensor and a target per zone, then tuning.
+
+    Saved to the entry's options, zones keyed by zone id (see room_control's
+    CONF_ keys). Field keys on the zones form carry the zone's name, because
+    zone names come from the controller and can't be translated.
+    """
+
+    def __init__(self) -> None:
+        self._zones: dict[str, dict[str, Any]] = {}
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        return await self.async_step_zones()
+
+    async def async_step_zones(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        client = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+        if client is None:
+            # Zones come from the running client; there is none until setup succeeds.
+            return self.async_abort(reason="not_loaded")
+        labels = _zone_labels(client.groups_by_id)
+
+        if user_input is not None:
+            self._zones = {}
+            for zone_id, label in labels.items():
+                zone: dict[str, Any] = {CONF_TARGET: user_input[f"{label} target"]}
+                if user_input.get(f"{label} sensor"):
+                    zone[CONF_SENSOR] = user_input[f"{label} sensor"]
+                self._zones[str(zone_id)] = zone
+            return await self.async_step_tuning()
+
+        saved = config_from_options(self.config_entry.options).zones
+        schema: dict[Any, Any] = {}
+        for zone_id, label in labels.items():
+            zone_settings = saved.get(zone_id, ZoneSettings())
+            # A suggested value, not a default, so the sensor can be cleared.
+            schema[vol.Optional(f"{label} sensor", description={"suggested_value": zone_settings.sensor})] = (
+                SENSOR_SELECTOR
+            )
+            schema[vol.Required(f"{label} target", default=zone_settings.target)] = TARGET_SELECTOR
+        return self.async_show_form(step_id="zones", data_schema=vol.Schema(schema))
+
+    async def async_step_tuning(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        if user_input is not None:
+            return self.async_create_entry(data={CONF_ZONES: self._zones, **user_input})
+
+        values = _tuning_values(config_from_options(self.config_entry.options))
+        schema = {
+            vol.Required(key, default=values[key]): NumberSelector(
+                NumberSelectorConfig(min=low, max=high, step=step, mode=NumberSelectorMode.BOX)
+            )
+            for key, (low, high, step) in TUNING_RANGES.items()
+        }
+        return self.async_show_form(step_id="tuning", data_schema=vol.Schema(schema))
+
+
+def _zone_labels(groups_by_id: dict[int, Any]) -> dict[int, str]:
+    """Each zone's name as its entities show it. Two zones with the same name
+    get their ids added, so neither one's fields overwrite the other's."""
+    names = {
+        zone_id: group.name if group.name is not None else f"Group {zone_id}"
+        for zone_id, group in sorted(groups_by_id.items())
+    }
+    counts = Counter(names.values())
+    return {zone_id: name if counts[name] == 1 else f"{name} ({zone_id})" for zone_id, name in names.items()}
+
+
+def _tuning_values(settings: Settings) -> dict[str, float]:
+    values = {key: getattr(settings.config, key) for key in TUNING_RANGES if key != CONF_MANUAL_HOLD}
+    values[CONF_MANUAL_HOLD] = settings.manual_hold / 60  # the form is in minutes
+    return values
 
 
 class CannotConnect(HomeAssistantError):

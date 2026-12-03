@@ -20,5 +20,38 @@
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
       "no_units": "No AC units were found"
     }
+  },
+  "options": {
+    "step": {
+      "zones": {
+        "title": "Room control: zones",
+        "description": "Pick a room temperature sensor and a target temperature for each zone. A zone with no sensor isn't controlled."
+      },
+      "tuning": {
+        "title": "Room control: tuning",
+        "description": "The defaults suit most homes. Times are in seconds unless marked otherwise.",
+        "data": {
+          "kp_cool": "Cooling proportional gain (damper % per °C)",
+          "ki_cool": "Cooling integral gain (damper % per °C per second)",
+          "kp_heat": "Heating proportional gain (damper % per °C)",
+          "ki_heat": "Heating integral gain (damper % per °C per second)",
+          "deadband": "Deadband (°C either side of the target)",
+          "min_interval": "Minimum time between damper changes to a zone (seconds)",
+          "step": "Damper step (%)",
+          "zone_min": "Lowest damper setting (%)",
+          "airflow_floor": "Minimum total damper across zones that are on (%)",
+          "stale_after": "Ignore a room sensor that hasn't reported for (seconds)",
+          "short_threshold": "A room is short when it is this far past its target, the wrong way (°C)",
+          "short_time": "Move the set-point once a room has been short for (seconds)",
+          "satisfied_time": "Move the set-point back once every room has been satisfied for (seconds)",
+          "setpoint_step": "Set-point step (°C)",
+          "max_offset": "Furthest the set-point may move from where it started (°C)",
+          "manual_hold": "A manual change wins for (minutes)"
+        }
+      }
+    },
+    "abort": {
+      "not_loaded": "The integration isn't connected to the controller yet. Try again once it has loaded."
+    }
   }
 }
