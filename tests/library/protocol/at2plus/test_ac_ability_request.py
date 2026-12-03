@@ -147,6 +147,10 @@ class TestAbilityRequestRetries(AbilityRequestTestCase):
         self.assertTrue(await _until(lambda: len(self.ability_requests()) >= 2))
         self.assertIsNone(self.client.aircons_by_id[0].ability)
 
+        # The re-sent request waits for its own reply: the bad reply's wake-up is spent.
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.ability_requests()), 2)
+
     async def test_late_ability_is_applied_and_entities_are_told_straight_away(self):
         self.use_timings()
         await self.receive(_status_frame(0))
