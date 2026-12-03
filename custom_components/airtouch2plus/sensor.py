@@ -18,7 +18,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import DOMAIN, zone_name
+from .const import DOMAIN, zone_labels, zone_name
 from .room_control_runner import RoomControlRunner
 
 _LOGGER = logging.getLogger(__name__)
@@ -245,11 +245,11 @@ class RoomControlStatus(_RoomControlSensor):
 
     @property
     def extra_state_attributes(self) -> dict:
-        groups = self._runner.client.groups_by_id
+        labels = zone_labels(self._runner.client.groups_by_id)
         return {
             "reason": None if self._runner.reason is None else self._runner.reason.value,
             "zones": {
-                zone_name(groups[zone_id]): _zone_attributes(advice)
+                labels[zone_id]: _zone_attributes(advice)
                 for zone_id, advice in self._runner.zones.items()
             },
         }

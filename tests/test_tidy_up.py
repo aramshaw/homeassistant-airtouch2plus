@@ -21,7 +21,6 @@ import pytest
 import custom_components.airtouch2plus as integration
 from custom_components.airtouch2plus import const, number as number_platform, sensor as sensor_platform
 from custom_components.airtouch2plus.Airtouch2PlusGroupEntity import AirTouch2PlusGroupEntity
-from custom_components.airtouch2plus.config_flow import _zone_labels
 from custom_components.airtouch2plus.room_control import (
     Aircon,
     Config,
@@ -105,7 +104,7 @@ def test_every_zone_label_comes_from_the_one_definition(name):
     assert AirTouch2PlusGroupEntity(g).name == expected
     assert number_platform.AirTouch2PlusZoneDamper(g).name == f"{expected} Damper"
     assert sensor_platform.zone_name is const.zone_name
-    assert _zone_labels({4: g}) == {4: expected}
+    assert const.zone_labels({4: g}) == {4: expected}
 
 
 def test_the_fallback_name_is_group_and_the_id():
@@ -115,12 +114,13 @@ def test_the_fallback_name_is_group_and_the_id():
 
 def test_the_group_fallback_is_written_once_in_the_integration():
     # The bundled library has its own copy; it can't import the integration.
-    copies = [
-        path.name
+    # Count occurrences, not files: a second copy inside const.py must fail too.
+    pattern = re.compile(r"""f["']Group \{""")
+    copies = {
+        path.name: len(pattern.findall(path.read_text(encoding="utf-8")))
         for path in PACKAGE.glob("*.py")
-        if re.search(r"""f["']Group \{""", path.read_text(encoding="utf-8"))
-    ]
-    assert copies == ["const.py"]
+    }
+    assert {name: n for name, n in copies.items() if n} == {"const.py": 1}
 
 
 def test_the_status_sensor_keys_its_zones_by_the_shared_name():

@@ -4,6 +4,9 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Fixed
+- **Zones with the same name now both show in the Room control status sensor** (#48). Before, if two zones had the same name, only one of them appeared in the sensor's zones attribute and the other's advice was hidden. Now both appear, with the zone number added to the name, the same way the options screen labels them.
+
 ## [0.6.1] - 2026-12-03
 
 ### Added
