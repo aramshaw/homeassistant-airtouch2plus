@@ -31,6 +31,13 @@ class TestAcStatus(unittest.TestCase):
         self.assertEqual(status2.to_bytes().hex(':'), raw2.hex(':'))
 
 
+    def test_deserialize_keeps_tenths(self):
+        # Locks in existing behaviour (issue #14): 737 on the wire is 23.7 degrees.
+        raw = bytes([(1 << 4 | 0), (1 << 4 | 3), 130, 0]) + \
+            (737).to_bytes(2, 'big') + bytes([0, 0, 0, 0])
+        self.assertEqual(AcStatus.from_bytes(raw).temperature, 23.7)
+
+
 class TestAcStatusMessage(unittest.TestCase):
     def test_serialize(self):
         status1 = AcStatus(1, AcPower.AWAY_OFF, AcMode.AUTO_COOL,

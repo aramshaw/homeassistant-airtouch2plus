@@ -5,7 +5,7 @@ import os
 COMPONENT = os.path.join(
     os.path.dirname(__file__), "..", "custom_components", "airtouch2plus"
 )
-MOVED_TO_CONST = {"UnitOfTemperature", "ATTR_TEMPERATURE", "PRECISION_WHOLE"}
+MOVED_TO_CONST = {"UnitOfTemperature", "ATTR_TEMPERATURE", "PRECISION_WHOLE", "PRECISION_TENTHS"}
 
 
 def test_climate_constants_come_from_homeassistant_const():
