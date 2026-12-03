@@ -123,6 +123,20 @@ def test_the_group_fallback_is_written_once_in_the_integration():
     assert copies == ["const.py"]
 
 
+def test_the_status_sensor_keys_its_zones_by_the_shared_name():
+    advice = SimpleNamespace(
+        status="ok", reason=SimpleNamespace(value="adjusted"), change=None, suggested=50, current=50
+    )
+    runner = SimpleNamespace(
+        ac_id=0,
+        client=SimpleNamespace(groups_by_id={4: group(4, "Lounge"), 5: group(5, None)}),
+        reason=None,
+        zones={4: advice, 5: advice},
+    )
+    zones = sensor_platform.RoomControlStatus(runner).extra_state_attributes["zones"]
+    assert list(zones) == ["Lounge", "Group 5"]
+
+
 def test_zone_entity_unique_ids_are_unchanged():
     g = group(4, "Lounge")
     assert AirTouch2PlusGroupEntity(g).unique_id == "at2plus_group_4"
