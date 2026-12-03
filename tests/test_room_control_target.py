@@ -15,6 +15,7 @@ AC7 "MANUAL: change a target from a dashboard on the real system" -> MANUAL
 AC8 "gate passes" -> the gate itself
 """
 import asyncio
+import copy
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -72,6 +73,7 @@ class FakeStates:
 
 
 def make_system(options=OPTIONS):
+    options = copy.deepcopy(options)
     client = SimpleNamespace(connected=True, aircons_by_id={}, groups_by_id={})
     client.aircons_by_id[0] = SimpleNamespace(
         status=SimpleNamespace(id=0, power=AcPower.ON, mode=AcMode.COOL, set_point=24.0),
@@ -162,7 +164,7 @@ def test_setting_the_number_writes_the_target_into_the_options():
     asyncio.run(target_number(sys).async_set_native_value(20.0))
 
     assert sys.entry.options == with_target(OPTIONS, 1, 20.0)
-    assert before == OPTIONS  # a new options dict, so HA sees the change
+    assert before == OPTIONS  # left as it was, so HA sees the new options as a change
 
 
 def test_setting_the_number_changes_the_next_suggestion_without_a_reload():

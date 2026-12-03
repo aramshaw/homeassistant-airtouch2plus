@@ -120,6 +120,12 @@ class RoomControlRunner:
 
         return remove
 
+    def update_settings(self, settings: Settings) -> None:
+        """New zone targets, without a reload (#54). The watched sensors are
+        unchanged: a sensor change reloads the entry instead."""
+        self.settings = settings
+        self.tick()
+
     def set_enabled(self, enabled: bool) -> None:
         """Switching on keeps the aircon's set-point as the baseline: while
         off, the baseline follows the set-point (see `_supervise`)."""

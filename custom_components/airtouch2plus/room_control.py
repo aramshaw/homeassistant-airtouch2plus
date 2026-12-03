@@ -12,7 +12,8 @@ proportional term only.
 target, it recommends moving the aircon's set-point a whole degree at a time,
 within a band around a baseline the caller supplies.
 
-`config_from_options` reads the options screen's values (#22).
+`config_from_options` reads the options screen's values (#22);
+`only_targets_changed` tells a target-only change from any other (#54).
 """
 from __future__ import annotations
 
@@ -202,6 +203,20 @@ def config_from_options(options: Mapping) -> Settings:
         float(options[CONF_MANUAL_HOLD]) * 60 if CONF_MANUAL_HOLD in options else Settings.manual_hold
     )
     return Settings(config=replace(defaults, **tuning), zones=zones, manual_hold=manual_hold)
+
+
+def only_targets_changed(old: Settings, new: Settings) -> bool:
+    """True when `new` differs from `old` in zone targets and nothing else
+    (#54): such a change can go to the running room control without a reload."""
+    if old == new:
+        return False
+
+    def without_targets(settings: Settings) -> Settings:
+        return replace(settings, zones={
+            zone_id: replace(zone, target=ZoneSettings.target) for zone_id, zone in settings.zones.items()
+        })
+
+    return without_targets(old) == without_targets(new)
 
 
 def tick(
