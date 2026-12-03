@@ -9,7 +9,7 @@ from airtouch2.common.NetClient import NetClient
 from airtouch2.protocol.at2plus.control_status_common import ControlStatusSubHeader, ControlStatusSubType, SubDataLength
 from airtouch2.protocol.at2plus.extended_common import ExtendedMessageSubType, ExtendedSubHeader
 from airtouch2.protocol.at2plus.message_common import HEADER_LENGTH, HEADER_MAGIC, Header, Message, MessageType
-from airtouch2.protocol.at2plus.messages.AcAbilityMessage import AcAbility, AcAbilityMessage, RequestAcAbilityMessage
+from airtouch2.protocol.at2plus.messages.AcAbilityMessage import AcAbilityMessage, RequestAcAbilityMessage
 from airtouch2.protocol.at2plus.messages.AcStatus import AcStatusMessage
 from airtouch2.common.Buffer import Buffer
 from airtouch2.protocol.at2plus.crc16_modbus import crc16
@@ -37,6 +37,14 @@ CONTROL_STATUS_REPLY_ADDRESS = 0xC0
 # request keeps the session active. See docs/controller-investigation.md.
 POLL_INTERVAL_SECONDS = 240
 
+# The AC ability (model name, modes, fan speeds) is requested when an AC is
+# first seen. Each request waits this long for a reply; a missing or garbled
+# reply is re-sent after each of these pauses, then one warning is logged and
+# requests continue at the slow rate until the ability arrives.
+ABILITY_REPLY_TIMEOUT_SECONDS = 5
+ABILITY_RETRY_DELAYS_SECONDS = (1, 2, 4)
+ABILITY_SLOW_RETRY_SECONDS = 60
+
 
 class At2PlusClient:
     def __init__(self, host: str, dump_responses: bool = False, task_creator: TaskCreator = asyncio.create_task):
@@ -58,8 +66,11 @@ class At2PlusClient:
         self._dump_responses = dump_responses
         self._task_creator = task_creator
         self._poll_task: asyncio.Task[None] | None = None
+        # Message-handler and ability tasks, cancelled and awaited by stop().
+        self._tasks: set[asyncio.Task] = set()
         self._new_ac_callbacks: list[Callback] = []
-        self._ability_message_queue: asyncio.Queue[AcAbilityMessage] = asyncio.Queue()
+        # Set by every ability reply, good or garbled, to wake the request.
+        self._ability_reply = asyncio.Event()
         self._found_ac = asyncio.Event()
         self._new_group_callbacks: list[Callback] = []
         self._console_temperature_callbacks: list[Callback] = []
@@ -88,6 +99,17 @@ class At2PlusClient:
             except asyncio.CancelledError:
                 pass
         await self._client.stop()
+        # Nothing the client started may outlive it (#15).
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _create_task(self, coro) -> None:
+        task = self._task_creator(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     def add_new_ac_callback(self, callback: Callback):
         self._new_ac_callbacks.append(callback)
@@ -177,11 +199,11 @@ class At2PlusClient:
             if subheader.sub_type == ControlStatusSubType.AC_STATUS:
                 status_message = AcStatusMessage.from_bytes(
                     message.data_buffer.read_bytes(subheader.subdata_length.total()))
-                self._task_creator(self._handle_status_message(status_message))
+                self._create_task(self._handle_status_message(status_message))
             elif subheader.sub_type == ControlStatusSubType.GROUP_STATUS:
                 group_status_message = GroupStatusMessage.from_bytes(
                     message.data_buffer.read_bytes(subheader.subdata_length.total()))
-                self._task_creator(self._handle_group_status_message(group_status_message))
+                self._create_task(self._handle_group_status_message(group_status_message))
             elif subheader.sub_type == ControlStatusSubType.EXTENDED_STATUS:
                 # Carries console temperatures and must also be acknowledged.
                 subdata = message.data_buffer.read_bytes(subheader.subdata_length.total())
@@ -202,8 +224,7 @@ class At2PlusClient:
             if subheader.sub_type == ExtendedMessageSubType.ABILITY:
                 ability_message_bytes = message.data_buffer.read_remaining()
                 _LOGGER.debug(f"Creating ability message from {len(ability_message_bytes)} bytes")
-                ability = AcAbilityMessage.from_bytes(ability_message_bytes)
-                await self._ability_message_queue.put(ability)
+                self._apply_ability_reply(ability_message_bytes)
             elif subheader.sub_type == ExtendedMessageSubType.GROUP_NAME:
                 group_names_subdata = message.data_buffer.read_remaining()
                 for id, name in group_names_from_subdata(group_names_subdata).items():
@@ -342,29 +363,70 @@ class At2PlusClient:
                 self.aircons_by_id[status.id] = At2PlusAircon(status, self)
                 for callback in self._new_ac_callbacks:
                     callback()
-                ability = await self._request_ac_ability(status.id)
-                while not ability:
-                    ability = await self._request_ac_ability(status.id)
-                self.aircons_by_id[status.id]._set_ability(ability)
-                _LOGGER.debug(f"Set ability of AC{status.id}")
+                # In the background: this status still applies straight away.
+                self._create_task(self._fetch_ability(status.id))
             self.aircons_by_id[status.id]._update_status(status)
             _LOGGER.debug(f"Updated AC {status.id} with value {status}")
         _LOGGER.debug("Finished handling AC status message")
 
-    async def _request_ac_ability(self, id: int) -> AcAbility | None:
+    def _apply_ability_reply(self, subdata: bytes) -> None:
+        """Apply an ability reply whenever it arrives, then wake the request.
+
+        A reply that fails to parse also wakes the request, so it is sent
+        again rather than waiting out its timeout. The frame passed its
+        checksum, so the stream is still in step: no session reset needed.
+        """
+        try:
+            abilities = AcAbilityMessage.from_bytes(subdata).abilities
+        except (ValueError, IndexError) as e:
+            _LOGGER.debug(f"Could not parse ability reply, will ask again: {e}")
+            abilities = []
+        for ability in abilities:
+            aircon = self.aircons_by_id.get(ability.ac_id)
+            if aircon is None:
+                _LOGGER.debug(f"Ignoring ability of unknown AC{ability.ac_id}")
+                continue
+            aircon._set_ability(ability)
+            _LOGGER.debug(f"Set ability of AC{ability.ac_id}: {ability}")
+        self._ability_reply.set()
+
+    async def _fetch_ability(self, id: int) -> None:
+        """Request an AC's ability until it arrives.
+
+        Re-sent after each pause in ABILITY_RETRY_DELAYS_SECONDS, then one
+        warning, then every ABILITY_SLOW_RETRY_SECONDS.
+        """
+        aircon = self.aircons_by_id[id]
+        attempt = 0
+        while aircon.ability is None:
+            attempt += 1
+            await self._request_ac_ability(id)
+            if aircon.ability is not None:
+                break
+            if attempt <= len(ABILITY_RETRY_DELAYS_SECONDS):
+                delay = ABILITY_RETRY_DELAYS_SECONDS[attempt - 1]
+            else:
+                if attempt == len(ABILITY_RETRY_DELAYS_SECONDS) + 1:
+                    _LOGGER.warning(
+                        f"No capabilities from AC{id} after {attempt} requests; "
+                        f"retrying every {ABILITY_SLOW_RETRY_SECONDS} s")
+                delay = ABILITY_SLOW_RETRY_SECONDS
+            await asyncio.sleep(delay)
+
+    async def _request_ac_ability(self, id: int) -> None:
+        """Send one ability request and wait, bounded, for a reply."""
         _LOGGER.debug(f"Requesting ability of AC{id}")
-        await self._client.send(RequestAcAbilityMessage(id))
-        _LOGGER.debug("Waiting for ability message response...")
-        ac_ability = await self._ability_message_queue.get()
-        _LOGGER.debug("Got ability message response")
-        if len(ac_ability.abilities) != 1:
-            _LOGGER.warning(f"Expected ability of single requested AC but got {len(ac_ability.abilities)}")
-            return None
-        if ac_ability.abilities[0].ac_id != id:
-            _LOGGER.warning(f"Requested ability of AC{id} but got AC{ac_ability.abilities[0].ac_id}")
-            return None
-        _LOGGER.debug(f"Got ability of AC{id}: {ac_ability.abilities[0]}")
-        return ac_ability.abilities[0]
+        self._ability_reply.clear()
+        try:
+            await self._client.send(RequestAcAbilityMessage(id))
+        except ConnectionError as e:
+            # Disconnected: the next attempt goes out after reconnecting.
+            _LOGGER.debug(f"Ability request for AC{id} not sent: {e}")
+            return
+        try:
+            await asyncio.wait_for(self._ability_reply.wait(), ABILITY_REPLY_TIMEOUT_SECONDS)
+        except TimeoutError:
+            _LOGGER.debug(f"No ability reply for AC{id} within {ABILITY_REPLY_TIMEOUT_SECONDS} s")
 
     async def _handle_group_status_message(self, message: GroupStatusMessage):
         _LOGGER.debug("Handling group status message")
