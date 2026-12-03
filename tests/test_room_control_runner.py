@@ -226,15 +226,78 @@ def test_a_stale_room_sensor_pauses_room_control_with_the_reason(tracker):
     assert status.extra_state_attributes["zones"]["Room A"]["reason"] == "sensor_stale"
 
 
-def test_an_unavailable_room_sensor_counts_as_stale(tracker):
+@pytest.mark.parametrize("value", ["unavailable", "unknown", "nan"])
+def test_a_room_sensor_that_is_not_a_number_counts_as_stale(tracker, value):
     sys = make_system()
     sys.runner.set_enabled(True)
-    sys.states.set(ROOM_A, "unavailable")
+    sys.states.set(ROOM_A, value)
 
     sys.runner.tick()
 
     assert sys.runner.status == "paused"
     assert sys.runner.zones[1].reason.value == "sensor_stale"
+
+
+def test_a_sensor_reporting_an_unchanged_value_is_not_stale(tracker):
+    sys = make_system()
+    sys.runner.set_enabled(True)
+    sys.states.set(ROOM_A, 22.0, age=3600)
+    sys.states.get(ROOM_A).last_reported = datetime.fromtimestamp(sys.clock.now, timezone.utc)
+
+    sys.runner.tick()
+
+    assert sys.runner.status == "advisory"
+
+
+@pytest.mark.parametrize(("mode", "status", "reason"), [
+    (AcMode.COOL, "advisory", None),
+    (AcMode.AUTO_COOL, "advisory", None),
+    (AcMode.HEAT, "advisory", None),
+    (AcMode.AUTO_HEAT, "advisory", None),
+    (AcMode.AUTO, "paused", "mode_not_served"),
+    (AcMode.DRY, "paused", "mode_not_served"),
+    (AcMode.FAN, "paused", "mode_not_served"),
+])
+def test_the_aircon_mode_decides_whether_room_control_serves(tracker, mode, status, reason):
+    sys = make_system(mode=mode)
+
+    sys.runner.set_enabled(True)
+
+    assert (sys.runner.status, sys.runner.reason and sys.runner.reason.value) == (status, reason)
+
+
+def test_heat_mode_gives_a_cold_room_more_air(tracker):
+    sys = make_system(mode=AcMode.AUTO_HEAT)
+    sys.states.set(ROOM_A, 19.0)
+
+    sys.runner.tick()
+
+    assert sys.runner.zones[1].suggested > 50
+
+
+def test_a_lost_connection_pauses_room_control(tracker):
+    sys = make_system()
+    sys.client.connected = False
+
+    sys.runner.set_enabled(True)
+
+    assert (sys.runner.status, sys.runner.reason.value) == ("paused", "disconnected")
+
+
+def test_an_unapplied_suggestion_is_not_held_back_by_the_rate_limit(tracker):
+    """Nothing is applied in advisory mode, so the next tick still suggests."""
+    sys = make_system()
+    sys.states.set(ROOM_A, 25.0)
+    sys.runner.tick()
+    first = sys.runner.zones[1]
+
+    sys.clock.now += 60
+    sys.states.set(ROOM_A, 25.0)
+    sys.runner.tick()
+
+    assert first.change is True
+    assert sys.runner.zones[1].change is True
+    assert sys.runner.zones[1].suggested >= first.suggested
 
 
 def test_the_aircon_off_pauses_room_control_and_holds_the_set_point(tracker):

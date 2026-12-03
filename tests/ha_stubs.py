@@ -91,6 +91,17 @@ class Platform(enum.StrEnum):
     NUMBER = "number"
     SELECT = "select"
     SENSOR = "sensor"
+    SWITCH = "switch"
+
+
+class _RestoreEntity:
+    """No last state unless a test sets `async_get_last_state`."""
+
+    async def async_added_to_hass(self) -> None:
+        pass
+
+    async def async_get_last_state(self):
+        return None
 
 
 class ConfigEntryNotReady(Exception):
@@ -207,10 +218,11 @@ def install() -> None:
             NumberMode=NumberMode)
     _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (_Entity,), {}),
             SensorDeviceClass=SensorDeviceClass, SensorStateClass=SensorStateClass)
+    _module("homeassistant.components.switch", SwitchEntity=type("SwitchEntity", (_Entity,), {}))
     _module("homeassistant.config_entries", ConfigEntry=object, ConfigFlow=ConfigFlow,
             OptionsFlow=OptionsFlow)
     _module("homeassistant.const", ATTR_TEMPERATURE="temperature", CONF_HOST="host", PERCENTAGE="%",
-            PRECISION_TENTHS=0.1, PRECISION_WHOLE=1.0, Platform=Platform,
+            PRECISION_TENTHS=0.1, PRECISION_WHOLE=1.0, Platform=Platform, STATE_ON="on",
             UnitOfTemperature=UnitOfTemperature, UnitOfTime=UnitOfTime)
     _module("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
     _module("homeassistant.data_entry_flow", FlowResult=dict)
@@ -227,4 +239,8 @@ def install() -> None:
     _module("homeassistant.helpers.entity_registry", async_get=lambda hass: None,
             async_entries_for_device=lambda *a, **k: [])
     _module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
-    _module("homeassistant.helpers.event", async_track_time_interval=lambda *a, **k: None)
+    _module("homeassistant.helpers.restore_state", RestoreEntity=_RestoreEntity)
+    # Each returns its unsubscribe callable, as in HA.
+    _module("homeassistant.helpers.event",
+            async_track_time_interval=lambda *a, **k: (lambda: None),
+            async_track_state_change_event=lambda *a, **k: (lambda: None))

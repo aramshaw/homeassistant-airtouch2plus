@@ -11,6 +11,8 @@ from custom_components.airtouch2plus import sensor as sensor_platform
 from custom_components.airtouch2plus.Airtouch2PlusGroupEntity import (
     AirTouch2PlusGroupEntity,
 )
+from custom_components.airtouch2plus.room_control import Settings
+from custom_components.airtouch2plus.room_control_runner import RoomControlRunner
 
 AIRCON_DEVICE = {"identifiers": {("airtouch2plus", "at2plus_ac_0")}}
 
@@ -44,7 +46,9 @@ def make_zones(client, names=("Living", "Kitchen", "Sitting")):
     for group_id, name in enumerate(names):
         make_group(client, group_id=group_id, name=name)
     hass = SimpleNamespace(data={"airtouch2plus": {"entry": client}})
-    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda func: None)
+    # Setup puts room control's runner on every entry (#23); no zones mapped.
+    entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda func: None,
+                            runtime_data=RoomControlRunner(hass, client, Settings()))
     return hass, entry
 
 
