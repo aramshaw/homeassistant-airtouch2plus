@@ -8,7 +8,7 @@ from airtouch2.at2plus import At2PlusGroup
 from homeassistant.components.fan import FanEntity, FanEntityFeature
 from homeassistant.helpers.entity import DeviceInfo
 
-from .const import DOMAIN
+from .const import DOMAIN, zone_name
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,11 +40,7 @@ class AirTouch2PlusGroupEntity(FanEntity):
     @property
     def name(self):
         """Return the name of this group."""
-        return (
-            self._group.name
-            if self._group.name is not None
-            else f"Group {self._group.status.id}"
-        )
+        return zone_name(self._group)
 
     @property
     def device_info(self) -> DeviceInfo:

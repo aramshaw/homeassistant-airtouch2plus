@@ -104,7 +104,7 @@ def test_every_zone_label_comes_from_the_one_definition(name):
 
     assert AirTouch2PlusGroupEntity(g).name == expected
     assert number_platform.AirTouch2PlusZoneDamper(g).name == f"{expected} Damper"
-    assert sensor_platform._zone_name(g) == expected
+    assert sensor_platform.zone_name is const.zone_name
     assert _zone_labels({4: g}) == {4: expected}
 
 
