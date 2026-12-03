@@ -170,6 +170,15 @@ def test_a_zone_minimum_off_the_grid_does_not_wind_the_integral_down_while_pinne
     assert state[1].integral == pytest.approx(_lowest(config) + 50.0)
 
 
+def test_a_step_that_is_not_saturated_still_stops_at_the_lowest_setting():
+    config = Config(zone_min=32, kp_cool=1.0, ki_cool=0.02)  # outputs clamp to 35
+    # Half a degree cold: 36 - 1 * 0.5 = 35.5 is not saturated, so the second
+    # tick integrates 36 - 0.02 * 0.5 * 300 = 33. That is under the lowest
+    # setting (35) but over the raw minimum (32), so only a clamp to 35 holds.
+    _, state = run_ticks(config, damper=36, temperature=21.5, ticks=2, dt=300.0)
+    assert state[1].integral >= _lowest(config)
+
+
 def test_the_output_leaves_the_limit_as_soon_as_the_room_turns_round():
     config = Config(zone_min=32)
     _, state = run_ticks(config, damper=100, temperature=17.0, ticks=60, dt=10.0)
