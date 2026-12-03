@@ -783,3 +783,19 @@ def test_unloading_the_entry_stops_the_timer_and_the_listeners(tracker):
     assert asyncio.run(integration.async_unload_entry(hass, entry)) is True
 
     assert sorted(tracker.unsubscribed) == ["state", "timer"]
+
+
+def test_status_sensor_disambiguates_same_named_zones(tracker):
+    sys = make_system(zones={
+        1: ZoneSettings(sensor=ROOM_A, target=22.0),
+        2: ZoneSettings(sensor=ROOM_B, target=22.0),
+    })
+    sys.client.groups_by_id[2].name = "Room A"
+    sys.states.set(ROOM_A, 25.0)
+    sys.states.set(ROOM_B, 21.0)
+    sys.runner.set_enabled(True)
+
+    zones = sensor_platform.RoomControlStatus(sys.runner).extra_state_attributes["zones"]
+    assert set(zones.keys()) == {"Room A (1)", "Room A (2)"}
+    assert zones["Room A (1)"]["suggested_damper"] == sys.runner.zones[1].suggested
+    assert zones["Room A (2)"]["suggested_damper"] == sys.runner.zones[2].suggested
