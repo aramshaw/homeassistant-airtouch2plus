@@ -265,16 +265,29 @@ def test_stale_sensor_pauses(reported_at, temperature):
     assert recs[1].reason is Reason.SENSOR_STALE
 
 
-def test_pause_resets_integrator():
+@pytest.mark.parametrize("pause", ["aircon_off", "disconnected", "mode_other", "zone_off", "stale"])
+def test_pause_resets_integrator(pause):
     state = {}
     t = 0.0
     # Build up integral on a warm room.
     for _ in range(20):
         recs, state = tick(snap(zone(damper=50, temperature=23.0, now=t), now=t), state, CONFIG)
         t += 60
-    # Long pause with the zone off, still warm.
+    # Long pause, room still warm.
     for _ in range(100):
-        recs, state = tick(snap(zone(on=False, damper=50, temperature=23.0, now=t), now=t), state, CONFIG)
+        aircon = {
+            "aircon_off": Aircon(on=False, connected=True, mode=Mode.COOL),
+            "disconnected": Aircon(on=True, connected=False, mode=Mode.COOL),
+            "mode_other": Aircon(on=True, connected=True, mode=Mode.OTHER),
+        }.get(pause, COOL_ON)
+        z = zone(
+            on=pause != "zone_off",
+            damper=50,
+            temperature=23.0,
+            reported_at=0.0 if pause == "stale" else None,
+            now=t,
+        )
+        recs, state = tick(snap(z, now=t, aircon=aircon), state, CONFIG)
         assert recs[1].damper is None
         t += 60
     # Resumed: same answer as a fresh controller.
