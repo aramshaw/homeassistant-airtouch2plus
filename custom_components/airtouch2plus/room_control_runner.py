@@ -181,14 +181,12 @@ class RoomControlRunner:
             self._setpoint_state = SetpointState()
         self._last_setpoint = current
 
-        rec, state = supervise(
-            snapshot, current, self.baseline, self._setpoint_state, self.settings.config)
-        # A suggested move restarts the supervisor's timers because it expects
-        # the move to be applied. Nothing is applied in advisory mode, so keep
-        # the timers running: the suggestion stays until it is applied or no
-        # longer holds.
-        if rec.setpoint is None:
-            self._setpoint_state = state
+        # Nothing is applied in advisory mode, so a suggested move must not
+        # restart the timers: the suggestion stays until it is applied or no
+        # longer holds, and other rooms' timers keep running meanwhile.
+        rec, self._setpoint_state = supervise(
+            snapshot, current, self.baseline, self._setpoint_state, self.settings.config,
+            restart_timers=False)
         suggested = current if rec.setpoint is None else rec.setpoint
         return SetpointAdvice(current, suggested, rec.setpoint is not None, rec.reason)
 
