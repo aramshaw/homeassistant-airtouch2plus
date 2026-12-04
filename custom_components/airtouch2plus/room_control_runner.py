@@ -273,9 +273,10 @@ class RoomControlRunner:
     def _send_damper(self, zone: Zone, damper: int) -> bool:
         """Send one zone's new damper, as `_damper_to_send` gives it. Only
         the damper: the zone's power is left as it is. Returns whether
-        anything was sent."""
+        anything was sent. A value already sent and not yet echoed is still
+        in flight, so it isn't sent again (a failed send drops its record)."""
         value = _damper_to_send(damper)
-        if value == zone.damper:
+        if value == zone.damper or self._sent.get(zone.zone_id) == value:
             return False
         group = self.client.groups_by_id[zone.zone_id]
         self._sent[zone.zone_id] = value
