@@ -75,8 +75,8 @@ def _damper_to_send(damper: int) -> int:
 
 @dataclass(frozen=True)
 class ZoneAdvice:
-    """`suggested` is the recommended damper, or the current one when the
-    logic recommends no change (`change` False). `controlling` is True while
+    """`suggested` is the recommended damper as room control would send it,
+    or the current one when that is no change (`change` False). `controlling` is True while
     room control drives the dampers."""
 
     zone_id: int
@@ -229,13 +229,16 @@ class RoomControlRunner:
             if zone is None:
                 continue
             rec = recommendations[zone_id]
-            if controlling and rec.damper is not None and self._send_damper(zone, rec.damper):
+            # The suggestion is the damper that would be sent, switch on or
+            # off. No change (damper None, or one that rounds to the current
+            # damper) shows the current damper: the airflow floor can give a
+            # reason without a change.
+            suggested = zone.damper if rec.damper is None else _damper_to_send(rec.damper)
+            change = suggested != zone.damper
+            if controlling and change and self._send_damper(zone, suggested):
                 sent.add(zone_id)
-            # No change (damper None) shows the current damper: the airflow
-            # floor can give a reason without a change.
-            suggested = zone.damper if rec.damper is None else rec.damper
             self.zones[zone_id] = ZoneAdvice(
-                zone_id, zone.damper, suggested, rec.damper is not None, rec.reason, controlling)
+                zone_id, zone.damper, suggested, change, rec.reason, controlling)
 
         # Only a damper actually sent starts the rate limit: a suggestion that
         # wasn't sent must not hold back the next one.
