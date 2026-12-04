@@ -9,7 +9,7 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ### Fixed
 - **Clearing a zone's room sensor now removes its room control entities** (#56). Before, the zone's suggested damper sensor and target number stayed in Home Assistant as "no longer provided" until you deleted them. Now they are removed when the integration reloads, and come back with the same IDs if you map a sensor again.
-- **Saving the room control settings no longer undoes a target set from the number while the form was open** (#56). Before, the form saved every zone's target as it first showed it, so a change from the number or an automation was lost. Now a target you didn't edit in the form keeps its current value, and one you edited is saved.
+- **Saving the room control settings no longer undoes a target set from the number while the settings were open** (#56, #59). Before, the form saved every zone's target as it first showed it, so a change from the number or a schedule was lost, including one made while the tuning page was open. Now a target you didn't edit in the form keeps its current value at the moment you save, and one you edited is saved.
 - **Zones with the same name now both show in the Room control status sensor** (#48). Before, if two zones had the same name, only one of them appeared in the sensor's zones attribute and the other's advice was hidden. Now both appear, with the zone number added to the name, the same way the options screen labels them.
 
 ## [0.6.1] - 2026-12-03

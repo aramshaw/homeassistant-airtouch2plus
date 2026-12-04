@@ -9,6 +9,8 @@ AC3 "a target changed while the zones form is open survives an unedited save; an
     -> unit (options flow through the stand-ins)
 AC4 "no other unique ID changes" -> unit (only the two room control patterns are removed)
 AC5 "gate passes" -> the gate itself
+AC6 "a target changed while the tuning page is open survives; an edited target is saved as typed"
+    -> unit (options flow through the stand-ins)
 """
 import asyncio
 from types import SimpleNamespace
@@ -63,17 +65,21 @@ def tuning_input():
 
 class FakeRegistry:
     def __init__(self, entries):
-        self.entries = entries  # config entry id -> list of unique IDs
+        # Like HA's registry: one store holding every config entry's entities.
+        self.entities = {
+            f"x.{unique_id}": SimpleNamespace(
+                entity_id=f"x.{unique_id}", unique_id=unique_id, config_entry_id=config_entry_id
+            )
+            for config_entry_id, unique_ids in entries.items()
+            for unique_id in unique_ids
+        }
         self.removed = []
 
     def async_get(self, hass):
         return self
 
     def entries_for(self, registry, config_entry_id):
-        return [
-            SimpleNamespace(entity_id=f"x.{unique_id}", unique_id=unique_id)
-            for unique_id in self.entries.get(config_entry_id, [])
-        ]
+        return [e for e in self.entities.values() if e.config_entry_id == config_entry_id]
 
     def async_remove(self, entity_id):
         self.removed.append(entity_id)
@@ -100,8 +106,8 @@ class FakeClient:
         pass
 
 
-def setup_with_registry(monkeypatch, options, entries):
-    registry = FakeRegistry(entries)
+def setup_with_registry(monkeypatch, options, entries=None, registry=None):
+    registry = registry or FakeRegistry(entries or {})
     monkeypatch.setattr(integration, "At2PlusClient", FakeClient)
     monkeypatch.setattr(integration, "migrate_zone_devices", lambda *args: None)
     monkeypatch.setattr(
@@ -168,24 +174,8 @@ def test_a_registry_failure_does_not_stop_setup(monkeypatch):
         raise RuntimeError("registry trouble")
 
     registry.async_remove = boom
-    monkeypatch.setattr(integration, "At2PlusClient", FakeClient)
-    monkeypatch.setattr(integration, "migrate_zone_devices", lambda *args: None)
-    monkeypatch.setattr(
-        integration, "er",
-        SimpleNamespace(async_get=registry.async_get, async_entries_for_config_entry=registry.entries_for,
-                        async_entries_for_device=lambda *a, **k: []),
-    )
 
-    async def forward(entry, platforms):
-        pass
-
-    hass = SimpleNamespace(data={}, config_entries=SimpleNamespace(async_forward_entry_setups=forward))
-    entry = SimpleNamespace(
-        entry_id="e1", data={"host": "192.0.2.1"}, options={},
-        add_update_listener=lambda listener: None, async_on_unload=lambda func: None,
-    )
-
-    assert asyncio.run(integration.async_setup_entry(hass, entry)) is True
+    setup_with_registry(monkeypatch, {}, registry=registry)  # asserts setup returned True
 
 
 # AC3
@@ -236,6 +226,47 @@ def test_a_whole_number_submitted_for_a_shown_float_counts_as_unedited():
     saved = run(flow.async_step_tuning(tuning_input()))["data"]
 
     assert saved[CONF_ZONES]["0"][CONF_TARGET] == 18.0  # int 21 equals the shown 21.0
+
+
+# Issue #59: the change can also land after the zones page, before the tuning page is saved.
+
+
+def test_a_target_changed_while_the_tuning_page_is_open_survives_an_unedited_save():
+    options = saved_options()
+    flow = options_flow(options)
+    run(flow.async_step_init())
+    run(flow.async_step_zones({"Lounge target": 21.0, "Study target": 23.0, "Group 2 target": 25.0}))
+    options[CONF_ZONES]["1"][CONF_TARGET] = 19.5  # the number or a schedule, tuning page open
+
+    saved = run(flow.async_step_tuning(tuning_input()))["data"]
+
+    assert {z: v[CONF_TARGET] for z, v in saved[CONF_ZONES].items()} == {"0": 21.0, "1": 19.5, "2": 25.0}
+
+
+def test_an_edited_target_is_saved_as_typed_even_if_the_stored_one_changed_later():
+    options = saved_options()
+    flow = options_flow(options)
+    run(flow.async_step_init())
+    run(flow.async_step_zones({"Lounge target": 21.0, "Study target": 24.0, "Group 2 target": 25.0}))
+    options[CONF_ZONES]["1"][CONF_TARGET] = 19.5
+
+    saved = run(flow.async_step_tuning(tuning_input()))["data"]
+
+    assert saved[CONF_ZONES]["1"][CONF_TARGET] == 24.0
+
+
+def test_a_zone_left_unedited_on_one_pass_is_saved_as_typed_when_edited_on_the_next():
+    options = saved_options()
+    flow = options_flow(options)
+    run(flow.async_step_init())
+    run(flow.async_step_zones({"Lounge target": 21.0, "Study target": 23.0, "Group 2 target": 25.0}))
+    run(flow.async_step_zones(None))  # back to the zones page on the same flow
+    run(flow.async_step_zones({"Lounge target": 21.0, "Study target": 24.0, "Group 2 target": 25.0}))
+    options[CONF_ZONES]["1"][CONF_TARGET] = 19.5
+
+    saved = run(flow.async_step_tuning(tuning_input()))["data"]
+
+    assert saved[CONF_ZONES]["1"][CONF_TARGET] == 24.0
 
 
 def test_a_zone_never_saved_keeps_working_with_the_default_target():

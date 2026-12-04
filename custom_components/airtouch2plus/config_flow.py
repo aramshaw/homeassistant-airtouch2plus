@@ -122,6 +122,7 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
         self._zones: dict[str, dict[str, Any]] = {}
         self._labels: dict[int, str] = {}  # the zones form's labels, kept for the submit
         self._shown_targets: dict[int, float] = {}  # the targets it showed, to spot edits
+        self._unedited: set[int] = set()  # zones whose target wasn't edited, resolved at save
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         return await self.async_step_zones()
@@ -135,15 +136,16 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             # Reuse the labels the form was built with: names can arrive from
             # the controller between showing and saving (#36).
-            # A target left as the form showed it keeps the stored value, read
-            # now: the number or a schedule may have changed it since the form
-            # opened (#56). An edited target wins.
-            stored = config_from_options(self.config_entry.options).zones
+            # Note which targets were left as the form showed them. Those keep
+            # the stored value, read when the options are saved: the number or
+            # a schedule may change it while either page is open (#56, #59).
+            # An edited target wins.
             self._zones = {}
+            self._unedited = set()
             for zone_id, label in self._labels.items():
                 target = user_input[f"{label} target"]
                 if zone_id in self._shown_targets and float(target) == float(self._shown_targets[zone_id]):
-                    target = stored.get(zone_id, ZoneSettings()).target
+                    self._unedited.add(zone_id)
                 zone: dict[str, Any] = {CONF_TARGET: target}
                 if user_input.get(f"{label} sensor"):
                     zone[CONF_SENSOR] = user_input[f"{label} sensor"]
@@ -166,6 +168,9 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_tuning(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         if user_input is not None:
+            stored = config_from_options(self.config_entry.options).zones
+            for zone_id in self._unedited:
+                self._zones[str(zone_id)][CONF_TARGET] = stored.get(zone_id, ZoneSettings()).target
             return self.async_create_entry(data={CONF_ZONES: self._zones, **user_input})
 
         values = _tuning_values(config_from_options(self.config_entry.options))
