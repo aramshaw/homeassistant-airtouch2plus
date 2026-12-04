@@ -292,6 +292,31 @@ def test_stale_sensor_pauses(reported_at, temperature):
     assert recs[1].reason is Reason.SENSOR_STALE
 
 
+# Issue #68: AC1 "3 h old, unchanged value is not stale by default" -> unit
+#            AC2 "no temperature (unavailable, unknown, not a number) is stale" -> unit
+#            AC3 "silent for over 6 h is stale by default" -> unit
+
+
+def test_a_sensor_silent_for_three_hours_is_not_stale_by_default():
+    now = 10 * 3600.0
+    z = zone(temperature=26.0, reported_at=now - 3 * 3600, now=now)
+    recs, _ = tick(snap(z, now=now), {}, CONFIG)
+    assert recs[1].reason is not Reason.SENSOR_STALE
+
+
+def test_a_sensor_silent_for_seven_hours_is_stale_by_default():
+    now = 10 * 3600.0
+    z = zone(temperature=26.0, reported_at=now - 7 * 3600, now=now)
+    recs, _ = tick(snap(z, now=now), {}, CONFIG)
+    assert recs[1].reason is Reason.SENSOR_STALE
+
+
+def test_a_zone_with_no_temperature_is_stale_however_fresh_the_report():
+    z = Zone(zone_id=1, on=True, damper=50, temperature=None, reported_at=1000.0, target=22.0)
+    recs, _ = tick(snap(z, now=1000.0), {}, CONFIG)
+    assert recs[1].reason is Reason.SENSOR_STALE
+
+
 @pytest.mark.parametrize("pause", ["aircon_off", "disconnected", "mode_other", "zone_off", "stale"])
 def test_pause_resets_integrator(pause):
     state = {}

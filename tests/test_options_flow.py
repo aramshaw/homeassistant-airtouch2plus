@@ -266,6 +266,25 @@ def test_partial_options_fill_the_rest_from_the_defaults():
     assert settings.manual_hold == 15 * 60
 
 
+# Issue #68: AC4 "a stored stale_after of 900 is the new default, other values kept" -> unit
+#            AC5 "the options screen accepts up to 86400 s" -> unit (TUNING_RANGES)
+
+
+def test_a_stored_old_default_stale_after_becomes_the_new_default():
+    settings = config_from_options({"stale_after": 900.0})
+
+    assert settings.config.stale_after == Config().stale_after
+
+
+def test_any_other_stored_stale_after_is_kept():
+    assert config_from_options({"stale_after": 1800.0}).config.stale_after == 1800.0
+    assert config_from_options({"stale_after": 21600.0}).config.stale_after == 21600.0
+
+
+def test_the_options_screen_accepts_stale_after_up_to_a_day():
+    assert config_flow.TUNING_RANGES["stale_after"][1] == 86400
+
+
 def test_a_zone_saved_without_a_target_gets_the_default_target():
     settings = config_from_options({CONF_ZONES: {"5": {CONF_SENSOR: "sensor.made_up"}}})
 
