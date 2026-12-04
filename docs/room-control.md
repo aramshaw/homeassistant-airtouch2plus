@@ -36,7 +36,7 @@ Zone reasons when advising:
 - `adjusted`: a damper change is suggested.
 - `in_deadband`: the room is within the deadband of its target.
 - `within_step`: the room is off target, but the damper it needs rounds to the current one.
-- `airflow_floor`: a higher damper is suggested to keep the total across zones that are on up to the minimum.
+- `airflow_floor`: the damper is raised, or kept from dropping, to keep the total across zones that are on up to the minimum. `change_suggested` shows whether that moves it from the current setting.
 
 Zone reasons when paused: `disconnected`, `aircon_off`, `mode_not_served`, `zone_off` (the zone is off) and `sensor_stale` (the room sensor is unavailable or quiet). The README's [Paused](../README.md#paused) list explains them.
 
