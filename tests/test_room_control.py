@@ -311,6 +311,17 @@ def test_a_sensor_silent_for_seven_hours_is_stale_by_default():
     assert recs[1].reason is Reason.SENSOR_STALE
 
 
+def test_the_default_stale_age_is_six_hours():
+    # CONFIG is Config(): the boundary is pinned either side of 6 h.
+    now = 10 * 3600.0
+    just_under = zone(temperature=26.0, reported_at=now - (6 * 3600 - 60), now=now)
+    just_over = zone(temperature=26.0, reported_at=now - (6 * 3600 + 60), now=now)
+    recs_under, _ = tick(snap(just_under, now=now), {}, CONFIG)
+    recs_over, _ = tick(snap(just_over, now=now), {}, CONFIG)
+    assert recs_under[1].reason is not Reason.SENSOR_STALE
+    assert recs_over[1].reason is Reason.SENSOR_STALE
+
+
 def test_a_zone_with_no_temperature_is_stale_however_fresh_the_report():
     z = Zone(zone_id=1, on=True, damper=50, temperature=None, reported_at=1000.0, target=22.0)
     recs, _ = tick(snap(z, now=1000.0), {}, CONFIG)

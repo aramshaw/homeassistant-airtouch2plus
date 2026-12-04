@@ -276,6 +276,12 @@ def test_a_stored_old_default_stale_after_becomes_the_new_default():
     assert settings.config.stale_after == Config().stale_after
 
 
+def test_a_stored_int_old_default_stale_after_becomes_the_new_default():
+    settings = config_from_options({"stale_after": 900})
+
+    assert settings.config.stale_after == Config().stale_after
+
+
 def test_any_other_stored_stale_after_is_kept():
     assert config_from_options({"stale_after": 1800.0}).config.stale_after == 1800.0
     assert config_from_options({"stale_after": 21600.0}).config.stale_after == 21600.0
