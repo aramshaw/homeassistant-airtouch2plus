@@ -23,6 +23,9 @@ AC6 "no zone is ever turned on or off" -> unit (every recorded command is set_da
 AC7 "REVIEW.md states the room control exception" -> no test (docs)
 AC8 "MANUAL: dampers move on the real system" -> MANUAL
 Maintainer: status reads "active" while the switch is on and nothing is paused -> unit
+Review: never send a damper below 5%, even with a zone minimum of 0 -> unit
+Review: no resend of a damper still in flight; a failed send is still retried -> unit
+Review: the suggestion is the damper that would be sent, switch on or off -> unit
 """
 import asyncio
 import logging
@@ -934,10 +937,78 @@ def test_a_change_that_rounds_to_the_current_damper_is_not_sent(tracker):
     sys = make_active(config=Config(step=3, kp_cool=5.0))
 
     warm_tick(sys, temperature=22.4)  # the logic asks for 51; 50 as a multiple of 5
-    assert (sys.runner.zones[1].suggested, sys.client.commands) == (51, [])
+    advice = sys.runner.zones[1]
+    assert (advice.suggested, advice.change, sys.client.commands) == (50, False, [])
     warm_tick(sys)  # not sent, so not rate limited
 
     assert damper_sends(sys, 1) == [70]
+
+
+@pytest.mark.parametrize("temperature, suggested, change", [(22.4, 50, False), (25.0, 65, True)])
+def test_switched_off_the_suggestion_is_the_damper_that_would_be_sent(
+        tracker, temperature, suggested, change):
+    """Advisory mode shows the same rounded damper the switch would send."""
+    sys = make_system(config=Config(step=3, kp_cool=5.0))
+    sys.runner.start()
+    report_status(sys)
+
+    warm_tick(sys, temperature=temperature)  # the logic asks for 51, or 66
+
+    advice = sys.runner.zones[1]
+    assert (advice.suggested, advice.change) == (suggested, change)
+    assert sys.client.commands == []
+
+
+def test_a_zone_minimum_of_0_never_sends_a_damper_below_5(tracker):
+    """A 0% damper may close the zone on the controller: room control never
+    turns a zone off, so the lowest damper it sends is 5%."""
+    sys = make_active(config=Config(zone_min=0))
+
+    warm_tick(sys, temperature=15.0)  # far too cold in cool mode: the logic asks for 0
+
+    assert damper_sends(sys, 1) == [5]
+    assert (sys.runner.zones[1].suggested, sys.runner.zones[1].change) == (5, True)
+
+
+def test_a_zone_minimum_of_0_suggests_5_with_the_switch_off(tracker):
+    sys = make_system(config=Config(zone_min=0))
+    sys.runner.start()
+    report_status(sys)
+
+    warm_tick(sys, temperature=15.0)
+
+    assert (sys.runner.zones[1].suggested, sys.runner.zones[1].change) == (5, True)
+    assert sys.client.commands == []
+
+
+def floor_system():
+    """Room A at its target; Room B (uncontrolled) at 20%, so the airflow
+    floor raises Room A's damper, without waiting for the rate limit."""
+    sys = make_active()
+    set_damper(sys, 2, 20)
+    return sys
+
+
+def test_the_airflow_floor_does_not_resend_a_damper_still_in_flight(tracker):
+    sys = floor_system()
+
+    warm_tick(sys, temperature=22.0)  # the floor sends 80
+    for _ in range(3):  # sensor reports before the controller's echo
+        warm_tick(sys, seconds=10, temperature=22.0)
+
+    assert damper_sends(sys, 1) == [80]
+
+
+def test_the_airflow_floor_resends_after_a_failed_send(tracker):
+    """Locks in existing behaviour: a failed send drops its record, so the
+    in-flight check above doesn't block the retry."""
+    sys = floor_system()
+    sys.client.fail_sends = True
+
+    warm_tick(sys, temperature=22.0)  # 80 fails
+    warm_tick(sys, seconds=10, temperature=22.0)
+
+    assert damper_sends(sys, 1) == [80, 80]
 
 
 def test_a_sent_damper_is_not_sent_again_until_the_rate_limit_passes(tracker):
