@@ -37,4 +37,4 @@ These are welcome. Say so in the pull request description.
 
 ## Licence
 
-This project is under the [MIT licence](LICENSE). By contributing, you agree your contribution is licensed under the same terms.
+This fork's changes are under the [MIT licence](LICENSE). [NOTICE](NOTICE) says what it doesn't cover. By contributing, you agree your contribution is licensed under the same terms.

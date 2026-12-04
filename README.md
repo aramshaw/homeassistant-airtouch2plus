@@ -38,4 +38,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
-[MIT](LICENSE).
+MIT for this fork's changes and the bundled library; see [LICENSE](LICENSE) and [NOTICE](NOTICE) for what it doesn't cover.
