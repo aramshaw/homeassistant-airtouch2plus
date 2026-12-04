@@ -17,7 +17,7 @@ The second page of **Configure**. Times are in seconds unless marked otherwise.
 | Damper step (%) | 5 | Suggested dampers are multiples of this. |
 | Lowest damper setting (%) | 30 | No suggested damper goes below this. |
 | Minimum total damper across zones that are on (%) | 100 | If the zones that are on add up to less, controlled zones are opened further, the one furthest from its target first. |
-| Ignore a room sensor that hasn't reported for (seconds) | 900 | A sensor this quiet counts as stale and its zone is paused. |
+| Ignore a room sensor that hasn't reported for (seconds) | 21600 (6 hours) | A sensor this quiet counts as stale and its zone is paused. Range 60 to 86400 (24 hours). Sensors that only report on change can be silent for hours. A sensor that is unavailable, unknown or not a number is stale straight away. A saved 900, the old default, is read as the new default. |
 | A room is short when it is this far past its target, the wrong way (°C) | 1.0 | With its damper fully open, a room this far off target is short. |
 | Move the set-point once a room has been short for (seconds) | 1200 | How long a room must stay short before a set-point move is suggested. |
 | Move the set-point back once every room has been satisfied for (seconds) | 1200 | How long every room must stay at target, with its damper near the lowest setting, before a move back is suggested. |
@@ -38,7 +38,7 @@ Zone reasons when advising:
 - `within_step`: the room is off target, but the damper it needs rounds to the current one.
 - `airflow_floor`: the damper is raised, or kept from dropping, to keep the total across zones that are on up to the minimum. `change_suggested` shows whether that moves it from the current setting.
 
-Zone reasons when paused: `disconnected`, `aircon_off`, `mode_not_served`, `zone_off` (the zone is off) and `sensor_stale` (the room sensor is unavailable or quiet). The README's [Paused](../README.md#paused) list explains them.
+Zone reasons when paused: `disconnected`, `aircon_off`, `mode_not_served`, `zone_off` (the zone is off) and `sensor_stale` (the room sensor is unavailable, unknown or not a number, or quiet for longer than the setting above). The README's [Paused](../README.md#paused) list explains them.
 
 The `Suggested set-point` sensor carries `reason`, `change_suggested` and `baseline` (the starting set-point). Its reasons:
 

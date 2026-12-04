@@ -82,7 +82,7 @@ The status shows `paused`, with a `reason` attribute, when it can't advise on an
 - `aircon_off`: the aircon is off.
 - `mode_not_served`: the aircon is in dry, fan, or auto before it has picked cooling or heating.
 - `zone_off`: every controlled zone is off.
-- `sensor_stale`: every controlled zone's room sensor is unavailable, or hasn't reported for 15 minutes.
+- `sensor_stale`: every controlled zone's room sensor is unavailable, unknown or not a number, or hasn't reported for 6 hours (adjustable up to 24 hours in the tuning).
 - `no_rooms`: no zone can be advised on, for different reasons, or no zone has a room sensor.
 
 ## Connection handling
