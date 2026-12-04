@@ -41,7 +41,7 @@ The climate entity offers the modes and fan speeds the aircon reports. The airco
 
 ## Room control
 
-Room control uses a temperature sensor in each room to decide each zone's damper. Rooms near their target get less air, and rooms far from it get more. If dampers alone can't get a room to its target, it nudges the aircon's single set-point a degree at a time, then moves it back once every room is satisfied.
+Room control uses a temperature sensor in each room to decide each zone's damper. Rooms short of their target (too warm when cooling, too cool when heating) get more air, and rooms past it get less. If dampers alone can't get a room to its target, it nudges the aircon's single set-point a degree at a time, then moves it back once every room is satisfied.
 
 **It is advisory only.** It shows what it would do, in the suggested damper, suggested set-point and status sensors, and sends nothing to the aircon. Dampers and the set-point change only when you change them. Use the suggestions to judge it against your own settings.
 
