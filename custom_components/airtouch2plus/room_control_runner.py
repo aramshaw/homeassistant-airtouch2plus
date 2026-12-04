@@ -273,15 +273,20 @@ class RoomControlRunner:
         group = self.client.groups_by_id[zone.zone_id]
         self._sent[zone.zone_id] = value
         self.hass.async_create_task(
-            self._async_set_damp(group, value), f"AirTouch room control zone {zone.zone_id} damper")
+            self._async_set_damp(zone.zone_id, group, value),
+            f"AirTouch room control zone {zone.zone_id} damper")
         return True
 
-    async def _async_set_damp(self, group, value: int) -> None:
+    async def _async_set_damp(self, zone_id: int, group, value: int) -> None:
         """A failed send is logged once until a send succeeds, and not
-        retried here: the rate limit lets a later tick try again."""
+        retried here: the rate limit lets a later tick try again. A failed
+        send never reaches the controller, so no echo of it can come: its
+        record goes, and a change to that value is a manual change."""
         try:
             await group.set_damp(value)
         except Exception as err:
+            if self._sent.get(zone_id) == value:
+                del self._sent[zone_id]
             if self._send_failing:
                 _LOGGER.debug("Room control could not set a zone damper: %s", err)
             else:
