@@ -336,7 +336,7 @@ def test_pause_resets_integrator(pause):
             on=pause != "zone_off",
             damper=50,
             temperature=23.0,
-            reported_at=0.0 if pause == "stale" else None,
+            reported_at=t - CONFIG.stale_after - 1 if pause == "stale" else None,
             now=t,
         )
         recs, state = tick(snap(z, now=t, aircon=aircon), state, CONFIG)
@@ -780,7 +780,7 @@ def test_pause_restarts_the_satisfied_timer():
 
 def test_stale_sensor_room_is_ignored_for_short():
     def zones(n):
-        return [zone(damper=100, temperature=24.5, target=22.0, reported_at=n - 5000, now=n)]
+        return [zone(damper=100, temperature=24.5, target=22.0, reported_at=n - CONFIG.stale_after - 1, now=n)]
 
     out, _, _ = supervise_for(zones, seconds=SHORT_TIME * 3, setpoint=24, baseline=24)
     assert moves(out) == []
@@ -788,7 +788,7 @@ def test_stale_sensor_room_is_ignored_for_short():
 
 def test_stale_sensor_room_does_not_block_satisfied():
     def zones(n):
-        stale = zone(2, damper=100, temperature=26.0, target=22.0, reported_at=n - 5000, now=n)
+        stale = zone(2, damper=100, temperature=26.0, target=22.0, reported_at=n - CONFIG.stale_after - 1, now=n)
         return [happy_cool(n, 1), stale]
 
     out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24)
@@ -813,7 +813,7 @@ def test_zone_that_is_off_is_ignored():
 
 def test_no_usable_rooms_means_no_change_and_no_step_back():
     def zones(n):
-        return [zone(damper=LOW, temperature=22.0, target=22.0, reported_at=n - 5000, now=n)]
+        return [zone(damper=LOW, temperature=22.0, target=22.0, reported_at=n - CONFIG.stale_after - 1, now=n)]
 
     out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24)
     assert moves(out) == []
@@ -828,7 +828,7 @@ def test_no_usable_rooms_clears_the_timers(maker, setpoint, spell):
     def zones(n):
         gap = n == spell  # one tick with no usable room
         if gap:
-            return [zone(damper=LOW, temperature=22.0, target=22.0, reported_at=n - 5000, now=n)]
+            return [zone(damper=LOW, temperature=22.0, target=22.0, reported_at=n - CONFIG.stale_after - 1, now=n)]
         return [maker(n)]
 
     out, _, _ = supervise_for(zones, seconds=spell * 2 + 60, setpoint=setpoint, baseline=24)

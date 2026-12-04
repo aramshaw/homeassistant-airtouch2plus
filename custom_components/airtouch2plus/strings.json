@@ -47,6 +47,9 @@
           "setpoint_step": "Set-point step (°C)",
           "max_offset": "Furthest the set-point may move from where it started (°C)",
           "manual_hold": "A manual change wins for (minutes)"
+        },
+        "data_description": {
+          "stale_after": "Sensors that only report on change can be silent for hours. A sensor that is unavailable is ignored straight away."
         }
       }
     },
