@@ -1140,7 +1140,8 @@ def test_a_failed_send_is_logged_once_and_retried_on_a_later_tick(tracker, caplo
 
 
 def test_a_console_change_to_the_value_of_a_failed_send_holds_the_zone(tracker):
-    """A failed send never reaches the controller, so no echo of it can come."""
+    """A failed send usually doesn't reach the controller. If it did, its echo
+    starts a hold: the fail-safe outcome."""
     sys = make_active()
     sys.client.fail_sends = True
     warm_tick(sys)  # 60 s: 85 fails
@@ -1148,6 +1149,52 @@ def test_a_console_change_to_the_value_of_a_failed_send_holds_the_zone(tracker):
     set_damper(sys, 1, 85)  # changed on the console, to the same value
     warm_tick(sys)
 
+    assert sys.runner.zones[1].reason.value == "manual_hold"
+
+
+def hold_sends(sys):
+    """Sends wait until the test runs them, as on a slow connection."""
+    pending = []
+    sys.hass.async_create_task = lambda coro, name=None, eager_start=True: pending.append(coro)
+    return pending
+
+
+def run_send(sys, coro, fail):
+    sys.client.fail_sends = fail
+    asyncio.run(coro)
+
+
+def test_an_older_failed_send_leaves_a_newer_sends_echo_unheld(tracker):
+    """Two sends to one zone in flight: the older one fails after the newer
+    one was sent. The newer send's echo is still the runner's own change."""
+    sys = make_active()  # Room A at its target: the runner wants no change
+    pending = hold_sends(sys)
+    zone = SimpleNamespace(zone_id=1, damper=50)
+    sys.runner._send_damper(zone, 85)
+    sys.runner._send_damper(zone, 90)
+
+    run_send(sys, pending[0], fail=True)  # 85 fails
+    run_send(sys, pending[1], fail=False)  # 90 goes through
+    set_damper(sys, 1, 90)  # its echo
+    sys.clock.now += 60
+    tracker.fire_timer()
+
+    assert sys.runner.zones[1].reason.value != "manual_hold"
+
+
+def test_two_sends_to_one_zone_failing_in_turn_raise_nothing(tracker):
+    sys = make_active()
+    pending = hold_sends(sys)
+    zone = SimpleNamespace(zone_id=1, damper=50)
+    sys.runner._send_damper(zone, 85)
+    sys.runner._send_damper(zone, 90)
+
+    run_send(sys, pending[0], fail=True)  # 85 fails
+    run_send(sys, pending[1], fail=True)  # 90 fails: no record of it left to drop
+
+    set_damper(sys, 1, 90)  # changed on the console, to the value of the failed send
+    sys.clock.now += 60
+    tracker.fire_timer()
     assert sys.runner.zones[1].reason.value == "manual_hold"
 
 
