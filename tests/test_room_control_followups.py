@@ -87,11 +87,14 @@ class FakeRegistry:
 
 class FakeClient:
     def __init__(self, host):
-        self.aircons_by_id = {0: SimpleNamespace(wait_until_ready=self._ready)}
+        self.aircons_by_id = {0: SimpleNamespace(wait_until_ready=self._ready, status=None)}
         self.groups_by_id = {0: object(), 1: object(), 2: object()}
 
     async def _ready(self):
         pass
+
+    def add_connection_callback(self, callback):
+        return lambda: None
 
     async def connect(self):
         return True

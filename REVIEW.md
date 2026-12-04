@@ -12,7 +12,7 @@
 - Unique ID formats are unchanged (list in CLAUDE.md); any new one has a migration and a test.
 - A new platform is in `PLATFORMS` in `__init__.py` and has its stub in `tests/ha_stubs.py`.
 - Protocol encode and decode changes have a byte-level test against a captured frame, including the CRC.
-- Commands to the controller only happen in response to a user or service call; set-up and reconnect only read.
+- Commands to the controller only happen in response to a user or service call; set-up and reconnect only read. One exception: room control may send zone damper commands, and nothing else, while its Room control switch is on. Never a zone's power, never on set-up, reload or reconnect before a fresh status, and never to a zone changed by hand within the manual hold time.
 - Migration code runs safely twice and only fills an area or name when the user hasn't set one.
 
 ## Skip

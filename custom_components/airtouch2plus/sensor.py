@@ -228,8 +228,9 @@ class RoomControlSuggestedSetpoint(_RoomControlSensor):
 
 
 class RoomControlStatus(_RoomControlSensor):
-    """off, advisory or paused, with the reason when paused and each zone's
-    advice in the attributes."""
+    """off, active or paused, with the reason when paused and each zone's
+    advice in the attributes. A zone's own status is advisory while the
+    switch is off."""
 
     _attr_has_entity_name = True
     _attr_name = "Room control status"

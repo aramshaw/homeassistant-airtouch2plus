@@ -53,6 +53,9 @@ class Reason(Enum):
     AT_LIMIT = "at_limit"
     NO_ROOMS = "no_rooms"
     HOLDING = "holding"
+    # Set by the runner, not by this logic (#24)
+    MANUAL_HOLD = "manual_hold"
+    WAITING_FOR_STATUS = "waiting_for_status"
 
 
 OLD_STALE_AFTER = 900.0  # the default before #68; a stored 900 means "never changed"

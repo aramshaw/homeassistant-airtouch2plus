@@ -1,13 +1,19 @@
-"""Runs room control inside Home Assistant (#23). Advisory only.
+"""Runs room control inside Home Assistant (#23, #24).
 
 Builds a snapshot from the client and from the room sensors' states, runs the
-logic in room_control.py and keeps the results for the advisory sensors.
+logic in room_control.py and keeps the results for the room control sensors.
 Ticks on a timer and whenever a mapped room sensor changes.
 
-It never sends anything to the aircon: no damper, set-point or other command.
+With the Room control switch on, it sends each recommended damper change to
+its zone (#24). That is the only command it sends: never a zone's power, and
+never the set-point, which stays a suggestion. Nothing is sent while the
+switch is off, while a pause holds, before a fresh status has arrived since
+start-up or the last reconnect, or to a zone whose damper was changed by hand
+within the manual hold time.
 """
 from __future__ import annotations
 
+import logging
 import math
 import time
 from dataclasses import dataclass, replace
@@ -36,16 +42,22 @@ from .room_control import (
     tick,
 )
 
+_LOGGER = logging.getLogger(__name__)
+
 TICK_INTERVAL = timedelta(seconds=60)
 
 OFF = "off"
 ADVISORY = "advisory"
+ACTIVE = "active"
 PAUSED = "paused"
+
+# The controller's damper step: every damper sent is a multiple of it.
+DAMPER_STEP = 5
 
 # Reasons that mean the zone isn't being controlled at the moment.
 PAUSE_REASONS = frozenset({
     Reason.AIRCON_OFF, Reason.DISCONNECTED, Reason.MODE_NOT_SERVED,
-    Reason.ZONE_OFF, Reason.SENSOR_STALE,
+    Reason.ZONE_OFF, Reason.SENSOR_STALE, Reason.MANUAL_HOLD,
 })
 
 # Everything else (auto before it picks a side, dry, fan) is not served.
@@ -56,17 +68,21 @@ _MODES = {AcMode.COOL: Mode.COOL, AcMode.AUTO_COOL: Mode.COOL,
 @dataclass(frozen=True)
 class ZoneAdvice:
     """`suggested` is the recommended damper, or the current one when the
-    logic recommends no change (`change` False)."""
+    logic recommends no change (`change` False). `controlling` is True while
+    room control drives the dampers."""
 
     zone_id: int
     current: int
     suggested: int
     change: bool
     reason: Reason
+    controlling: bool = False
 
     @property
     def status(self) -> str:
-        return PAUSED if self.reason in PAUSE_REASONS else ADVISORY
+        if self.reason in PAUSE_REASONS:
+            return PAUSED
+        return ACTIVE if self.controlling else ADVISORY
 
 
 @dataclass(frozen=True)
@@ -97,15 +113,28 @@ class RoomControlRunner:
         self._last_setpoint: int | None = None
         self._unsubscribe: list[Callable[[], None]] = []
         self._listeners: list[Callable[[], None]] = []
+        self._seen: dict[int, int] = {}  # each controlled zone's damper at the last tick
+        self._sent: dict[int, int] = {}  # the damper last sent to a zone, until the zone changes
+        self._hold_until: dict[int, float] = {}  # manual hold, by zone id
+        self._send_failing = False
+        # The library replaces a status object with each status it receives,
+        # so a status that is not one of these has arrived since. The aircon
+        # status setup waited for doesn't count: the first command waits for
+        # the next one (the client asks for one at least every 4 minutes).
+        # Zone statuses only arrive on a change, so setup's count at start-up.
+        self._ac_status_before = client.aircons_by_id[self.ac_id].status
+        self._group_statuses_before: dict[int, object] = {}
 
     def start(self) -> None:
-        """Tick on the timer and when a mapped room sensor changes."""
+        """Tick on the timer and when a mapped room sensor changes. Watch the
+        connection: after a reconnect, commands wait for fresh statuses."""
         self._unsubscribe.append(
             async_track_time_interval(self.hass, self._on_timer, TICK_INTERVAL))
         sensors = [zone.sensor for zone in self.settings.controlled_zones.values()]
         if sensors:
             self._unsubscribe.append(
                 async_track_state_change_event(self.hass, sensors, self._on_sensor))
+        self._unsubscribe.append(self.client.add_connection_callback(self._on_connection))
 
     def stop(self) -> None:
         while self._unsubscribe:
@@ -128,8 +157,12 @@ class RoomControlRunner:
 
     def set_enabled(self, enabled: bool) -> None:
         """Switching on keeps the aircon's set-point as the baseline: while
-        off, the baseline follows the set-point (see `_supervise`)."""
+        off, the baseline follows the set-point (see `_supervise`). Switching
+        off ends any manual hold. Restoring the switch on at start-up sends
+        nothing until a fresh status arrives (see `_has_fresh_status`)."""
         self.enabled = enabled
+        if not enabled:
+            self._hold_until.clear()
         self.tick()
 
     @callback
@@ -141,28 +174,123 @@ class RoomControlRunner:
         self.tick()
 
     @callback
-    def tick(self) -> None:
-        """One control step. Computes advice whether the switch is on or off."""
-        aircon = self.client.aircons_by_id[self.ac_id]
-        snapshot = self._snapshot(aircon)
+    def _on_connection(self) -> None:
+        """Connected or disconnected: the statuses held now are old."""
+        self._ac_status_before = self.client.aircons_by_id[self.ac_id].status
+        self._group_statuses_before = {
+            zone_id: group.status for zone_id, group in self.client.groups_by_id.items()
+        }
 
-        recommendations, zone_state = tick(snapshot, self._zone_state, self.settings.config)
-        # Nothing is applied in advisory mode, so no change was made: the rate
-        # limit must not hold back the next suggestion.
-        self._zone_state = {z: replace(s, last_change=None) for z, s in zone_state.items()}
+    def _has_fresh_status(self) -> bool:
+        """An aircon status and the zones' statuses have arrived since
+        start-up or the last (re)connect. A lost connection is a pause of
+        its own (`_aircon_pause`)."""
+        if self.client.aircons_by_id[self.ac_id].status is self._ac_status_before:
+            return False
+        groups = self.client.groups_by_id
+        return all(
+            groups[zone_id].status is not before
+            for zone_id, before in self._group_statuses_before.items()
+            if zone_id in groups
+        )
+
+    @callback
+    def tick(self) -> None:
+        """One control step. Computes advice whether the switch is on or off,
+        and with it on, sends the damper changes."""
+        aircon = self.client.aircons_by_id[self.ac_id]
+        now = self._clock()
+        held = self._held_zones(now)
+        snapshot = self._snapshot(aircon, now, held)
+        controlling = (
+            self.enabled and _aircon_pause(snapshot.aircon) is None and self._has_fresh_status()
+        )
+
+        previous = self._zone_state
+        recommendations, zone_state = tick(snapshot, previous, self.settings.config)
+        zones = {zone.zone_id: zone for zone in snapshot.zones}
+        sent: set[int] = set()
         self.zones = {}
-        for zone in snapshot.zones:
-            rec = recommendations[zone.zone_id]
+        for zone_id in self.settings.controlled_zones:
+            if zone_id in held:
+                damper = self.client.groups_by_id[zone_id].status.damp
+                self.zones[zone_id] = ZoneAdvice(
+                    zone_id, damper, damper, False, Reason.MANUAL_HOLD, controlling)
+                continue
+            zone = zones.get(zone_id)
+            if zone is None:
+                continue
+            rec = recommendations[zone_id]
+            if controlling and rec.damper is not None and self._send_damper(zone, rec.damper):
+                sent.add(zone_id)
             # No change (damper None) shows the current damper: the airflow
             # floor can give a reason without a change.
             suggested = zone.damper if rec.damper is None else rec.damper
-            self.zones[zone.zone_id] = ZoneAdvice(
-                zone.zone_id, zone.damper, suggested, rec.damper is not None, rec.reason)
+            self.zones[zone_id] = ZoneAdvice(
+                zone_id, zone.damper, suggested, rec.damper is not None, rec.reason, controlling)
 
+        # Only a damper actually sent starts the rate limit: a suggestion that
+        # wasn't sent must not hold back the next one.
+        self._zone_state = {
+            zone_id: state if zone_id in sent
+            else replace(state, last_change=previous.get(zone_id, ZoneState()).last_change)
+            for zone_id, state in zone_state.items()
+        }
         self.setpoint = self._supervise(snapshot)
         self.status, self.reason = self._status(snapshot)
         for listener in list(self._listeners):
             listener()
+
+    def _held_zones(self, now: float) -> set[int]:
+        """Watch each controlled zone's damper. A change the runner didn't
+        send came from the console or the app: while the switch is on, the
+        zone is held for the manual hold time. Returns the zones held now."""
+        groups = self.client.groups_by_id
+        for zone_id in self.settings.controlled_zones:
+            group = groups.get(zone_id)
+            if group is None:
+                continue
+            damper = group.status.damp
+            seen = self._seen.get(zone_id)
+            self._seen[zone_id] = damper
+            if seen is None or damper == seen:
+                continue
+            if damper == self._sent.pop(zone_id, None):
+                continue  # the controller echoing the runner's own change
+            if self.enabled:
+                self._hold_until[zone_id] = now + self.settings.manual_hold
+        self._hold_until = {z: until for z, until in self._hold_until.items() if until > now}
+        return {z for z in self._hold_until if z in groups and z in self.settings.controlled_zones}
+
+    def _send_damper(self, zone: Zone, damper: int) -> bool:
+        """Send one zone's new damper, as a multiple of the controller's step.
+        Only the damper: the zone's power is left as it is. Returns whether
+        anything was sent. The zone minimum is a multiple of 5 (the options
+        screen's step), so rounding never takes a damper below it."""
+        value = DAMPER_STEP * round(damper / DAMPER_STEP)
+        if value == zone.damper:
+            return False
+        group = self.client.groups_by_id[zone.zone_id]
+        self._sent[zone.zone_id] = value
+        self.hass.async_create_task(
+            self._async_set_damp(group, value), f"AirTouch room control zone {zone.zone_id} damper")
+        return True
+
+    async def _async_set_damp(self, group, value: int) -> None:
+        """A failed send is logged once until a send succeeds, and not
+        retried here: the rate limit lets a later tick try again."""
+        try:
+            await group.set_damp(value)
+        except Exception as err:
+            if self._send_failing:
+                _LOGGER.debug("Room control could not set a zone damper: %s", err)
+            else:
+                self._send_failing = True
+                _LOGGER.warning(
+                    "Room control could not set a zone damper (%s); it tries again later", err)
+            return
+        self._send_failing = False
+        _LOGGER.debug("Room control set zone %s damper to %s%%", group.status.id, value)
 
     def _current_setpoint(self) -> int | None:
         set_point = self.client.aircons_by_id[self.ac_id].status.set_point
@@ -203,17 +331,21 @@ class RoomControlRunner:
         if aircon_pause is not None:
             return PAUSED, aircon_pause
         reasons = {advice.reason for advice in self.zones.values()}
-        if not any(advice.status == ADVISORY for advice in self.zones.values()):
+        if all(advice.status == PAUSED for advice in self.zones.values()):
             return PAUSED, next(iter(reasons)) if len(reasons) == 1 else Reason.NO_ROOMS
-        return ADVISORY, None
+        if not self._has_fresh_status():
+            return PAUSED, Reason.WAITING_FOR_STATUS
+        return ACTIVE, None
 
-    def _snapshot(self, aircon) -> Snapshot:
+    def _snapshot(self, aircon, now: float, held: set[int]) -> Snapshot:
+        """A held zone is left out of control, and its damper counts towards
+        the airflow floor like an uncontrolled zone's."""
         groups = self.client.groups_by_id
         controlled = self.settings.controlled_zones
         zones = []
         for zone_id, zone in controlled.items():
             group = groups.get(zone_id)
-            if group is None:
+            if group is None or zone_id in held:
                 continue
             temperature, reported_at = self._room(zone.sensor)
             zones.append(Zone(
@@ -222,11 +354,11 @@ class RoomControlRunner:
             ))
         others = tuple(
             group.status.damp for zone_id, group in groups.items()
-            if zone_id not in controlled and group.is_on()
+            if (zone_id not in controlled or zone_id in held) and group.is_on()
         )
         mode = _MODES.get(aircon.status.mode, Mode.OTHER)
         return Snapshot(
-            now=self._clock(),
+            now=now,
             aircon=Aircon(on=aircon.is_on(), connected=self.client.connected, mode=mode),
             zones=tuple(zones),
             other_dampers=others,

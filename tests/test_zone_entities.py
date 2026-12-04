@@ -24,7 +24,7 @@ def make_client(connected=True):
         sent.append(message)
 
     return SimpleNamespace(
-        aircons_by_id={0: object()},
+        aircons_by_id={0: SimpleNamespace(status=None)},
         groups_by_id={},
         console_temperatures={},
         connected=connected,

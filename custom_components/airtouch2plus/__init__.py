@@ -69,7 +69,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise ConfigEntryNotReady("No AC units were found")
         await _wait_for_abilities(client)
         hass.data[DOMAIN][entry.entry_id] = client
-        # Room control, advisory only: it sends nothing to the aircon (#23).
+        # Room control (#23). It sets zone dampers only while its switch is on (#24).
         entry.runtime_data = RoomControlRunner(hass, client, config_from_options(entry.options))
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         # Saved options take effect without a restart (#22, #54).
