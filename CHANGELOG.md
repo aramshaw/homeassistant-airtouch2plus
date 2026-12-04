@@ -5,6 +5,7 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 ## [Unreleased]
 
 ### Fixed
+- **The integration's "Report an issue" and documentation links now go to this project** (#63). Before, "Report an issue" opened the upstream project's tracker, which can't act on reports for this fork, and the documentation link opened Home Assistant's page for the core AirTouch 2 integration. Now both open this repository.
 - **Room control no longer pauses steady rooms whose sensor only reports on change** (#68). Before, a room sensor that stayed quiet for 15 minutes was paused as "sensor stale", and many battery sensors go quiet for an hour or two when the room is steady, so those rooms dropped out when control mattered most. Now a quiet sensor is only ignored after 6 hours (adjustable up to 24 hours), and a sensor that is unavailable or unknown is still ignored straight away. Saved settings that still hold the old 15 minute default pick up the new one. Any other value you saved is kept.
 
 ## [0.6.2] - 2026-12-04
