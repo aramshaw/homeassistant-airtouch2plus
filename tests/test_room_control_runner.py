@@ -12,8 +12,20 @@ AC6 "existing unique IDs unchanged, new ones listed in CLAUDE.md" -> existing en
 AC7 "MANUAL: a day on the real system" -> MANUAL
 AC8 "gate passes" -> the gate itself
 PM note: a floor-held zone with damper=None shows its current damper and no change -> unit
+
+Issue #24: room control drives the zone dampers when switched on.
+AC1 "switch on: one damper command per change, a multiple of 5" -> unit (fake client records commands)
+AC2 "switch off: nothing sent" -> unit
+AC3 "disconnected, unserved mode or start-up before fresh data: nothing sent, status gives the reason" -> unit
+AC4 "a damper change the runner didn't make holds the zone, then control resumes" -> unit (fake clock)
+AC5 "a failed send doesn't raise and isn't retried more than once per tick" -> unit (fake send raises)
+AC6 "no zone is ever turned on or off" -> unit (every recorded command is set_damp)
+AC7 "REVIEW.md states the room control exception" -> no test (docs)
+AC8 "MANUAL: dampers move on the real system" -> MANUAL
+Maintainer: status reads "active" while the switch is on and nothing is paused -> unit
 """
 import asyncio
+import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -24,7 +36,7 @@ import custom_components.airtouch2plus as integration
 from custom_components.airtouch2plus import room_control_runner as runner_module
 from custom_components.airtouch2plus import sensor as sensor_platform
 from custom_components.airtouch2plus import switch as switch_platform
-from custom_components.airtouch2plus.room_control import Settings, ZoneSettings
+from custom_components.airtouch2plus.room_control import Config, Settings, ZoneSettings
 from custom_components.airtouch2plus.room_control_runner import RoomControlRunner
 
 AIRCON_DEVICE = {"identifiers": {("airtouch2plus", "at2plus_ac_0")}}
@@ -37,19 +49,46 @@ START = 1_000_000.0
 
 
 class FakeClient:
-    """Every method that would send something records it in `commands`."""
+    """Every method that would send something records it in `commands`.
+    With `fail_sends`, a command raises when awaited, as a lost TCP session does."""
 
     def __init__(self, connected=True):
         self.connected = connected
         self.commands = []
         self.aircons_by_id = {}
         self.groups_by_id = {}
+        self.fail_sends = False
+        self._connection_callbacks = []
 
     async def send(self, message):
         self.commands.append(("send", message))
 
     async def activate_favourite(self, favourite_id):
         self.commands.append(("activate_favourite", favourite_id))
+
+    def add_connection_callback(self, callback):
+        self._connection_callbacks.append(callback)
+        return lambda: self._connection_callbacks.remove(callback)
+
+    def set_connected(self, connected):
+        self.connected = connected
+        for callback in list(self._connection_callbacks):
+            callback()
+
+
+class _Done:
+    """A command that completes at once."""
+
+    def __await__(self):
+        return iter(())
+
+
+class _Failed:
+    """A command that raises when awaited."""
+
+    def __await__(self):
+        raise ConnectionError("AirTouch TCP write failed; command was not retried")
+        yield
 
 
 class _Commands:
@@ -59,7 +98,11 @@ class _Commands:
 
     def __getattr__(self, name):
         if name in self.COMMANDS:
-            return lambda *args, **kwargs: self._client.commands.append((name, args))
+            def command(*args, **kwargs):
+                self._client.commands.append((name, args))
+                self.calls.append((name, args))
+                return _Failed() if self._client.fail_sends else _Done()
+            return command
         raise AttributeError(name)
 
 
@@ -68,6 +111,7 @@ class FakeAircon(_Commands):
 
     def __init__(self, client, power=AcPower.ON, mode=AcMode.COOL, set_point=24.0):
         self._client = client
+        self.calls = []
         self.status = SimpleNamespace(id=0, power=power, mode=mode, set_point=set_point)
         client.aircons_by_id[0] = self
 
@@ -83,6 +127,7 @@ class FakeGroup(_Commands):
 
     def __init__(self, client, group_id, name, damp=50, power=GroupPower.ON):
         self._client = client
+        self.calls = []
         self.name = name
         self.status = SimpleNamespace(id=group_id, power=power, damp=damp)
         client.groups_by_id[group_id] = self
@@ -111,6 +156,23 @@ class FakeStates:
 
     def get(self, entity_id):
         return self._states.get(entity_id)
+
+
+class FakeHass:
+    """Runs each task at once, to its end: a fake command never waits."""
+
+    def __init__(self, states):
+        self.states = states
+        self.tasks = 0
+
+    def async_create_task(self, coro, name=None, eager_start=True):
+        self.tasks += 1
+        try:
+            coro.send(None)
+        except StopIteration:
+            return
+        coro.close()
+        raise AssertionError("a task waited on something")
 
 
 class Tracker:
@@ -147,7 +209,7 @@ def tracker(monkeypatch):
     return tracker
 
 
-def make_system(zones=None, **aircon):
+def make_system(zones=None, config=None, manual_hold=3600.0, **aircon):
     """Zone 1 (Room A) is controlled; zone 2 (Room B) is on, uncontrolled, at
     100% so the airflow floor stays out of the way unless a test wants it."""
     clock = Clock()
@@ -157,10 +219,59 @@ def make_system(zones=None, **aircon):
     FakeGroup(client, 2, "Room B", damp=100)
     states = FakeStates(clock)
     states.set(ROOM_A, 22.0)
-    hass = SimpleNamespace(states=states)
-    settings = Settings(zones=zones if zones is not None else {1: ZoneSettings(sensor=ROOM_A, target=22.0)})
+    hass = FakeHass(states)
+    settings = Settings(
+        config=config or Config(),
+        zones=zones if zones is not None else {1: ZoneSettings(sensor=ROOM_A, target=22.0)},
+        manual_hold=manual_hold,
+    )
     runner = RoomControlRunner(hass, client, settings, clock=clock)
     return SimpleNamespace(clock=clock, client=client, states=states, hass=hass, runner=runner)
+
+
+def report_status(sys, aircon=True, groups=True):
+    """The controller reports a full status: the library replaces each status
+    object, as it does for every status message."""
+    if aircon:
+        ac = sys.client.aircons_by_id[0]
+        ac.status = SimpleNamespace(**vars(ac.status))
+    if groups:
+        for group in sys.client.groups_by_id.values():
+            group.status = SimpleNamespace(**vars(group.status))
+
+
+def set_damper(sys, zone_id, damp):
+    """A zone status with a new damper, from the console, the app or an echo."""
+    group = sys.client.groups_by_id[zone_id]
+    group.status = SimpleNamespace(**{**vars(group.status), "damp": damp})
+
+
+def echo(sys):
+    """The controller reports each zone at the damper last sent to it."""
+    for zone_id, group in sys.client.groups_by_id.items():
+        sent = damper_sends(sys, zone_id)
+        if sent:
+            set_damper(sys, zone_id, sent[-1])
+
+
+def damper_sends(sys, zone_id):
+    return [args[0] for name, args in sys.client.groups_by_id[zone_id].calls if name == "set_damp"]
+
+
+def make_active(**kwargs):
+    """Running, switched on, and a full status has arrived since start-up."""
+    sys = make_system(**kwargs)
+    sys.runner.start()
+    sys.runner.set_enabled(True)
+    report_status(sys)
+    return sys
+
+
+def warm_tick(sys, seconds=60, temperature=25.0):
+    """Room A 3 °C over its target in cool mode: it wants more air."""
+    sys.clock.now += seconds
+    sys.states.set(ROOM_A, temperature)
+    sys.runner.tick()
 
 
 def added(entity):
@@ -239,40 +350,38 @@ def test_a_room_sensor_that_is_not_a_number_counts_as_stale(tracker, value):
 
 
 def test_a_sensor_reporting_an_unchanged_value_is_not_stale(tracker):
-    sys = make_system()
-    sys.runner.set_enabled(True)
+    sys = make_active()
     sys.states.set(ROOM_A, 22.0, age=3600)
     sys.states.get(ROOM_A).last_reported = datetime.fromtimestamp(sys.clock.now, timezone.utc)
 
     sys.runner.tick()
 
-    assert sys.runner.status == "advisory"
+    assert sys.runner.status == "active"
 
 
 # Issue #68: a numeric sensor that has been quiet for three hours is still trusted
 def test_a_numeric_sensor_quiet_for_three_hours_is_not_stale(tracker):
-    sys = make_system()
-    sys.runner.set_enabled(True)
+    sys = make_active()
     sys.states.set(ROOM_A, 22.0, age=3 * 3600)
 
     sys.runner.tick()
 
-    assert sys.runner.status == "advisory"
+    assert sys.runner.status == "active"
 
 
 @pytest.mark.parametrize(("mode", "status", "reason"), [
-    (AcMode.COOL, "advisory", None),
-    (AcMode.AUTO_COOL, "advisory", None),
-    (AcMode.HEAT, "advisory", None),
-    (AcMode.AUTO_HEAT, "advisory", None),
+    (AcMode.COOL, "active", None),
+    (AcMode.AUTO_COOL, "active", None),
+    (AcMode.HEAT, "active", None),
+    (AcMode.AUTO_HEAT, "active", None),
     (AcMode.AUTO, "paused", "mode_not_served"),
     (AcMode.DRY, "paused", "mode_not_served"),
     (AcMode.FAN, "paused", "mode_not_served"),
 ])
 def test_the_aircon_mode_decides_whether_room_control_serves(tracker, mode, status, reason):
-    sys = make_system(mode=mode)
+    sys = make_active(mode=mode)
 
-    sys.runner.set_enabled(True)
+    sys.runner.tick()
 
     assert (sys.runner.status, sys.runner.reason and sys.runner.reason.value) == (status, reason)
 
@@ -340,12 +449,15 @@ def test_with_no_zone_mapped_room_control_is_paused_with_no_rooms(tracker):
     assert (sys.runner.status, sys.runner.reason.value) == ("paused", "no_rooms")
 
 
-def test_room_control_reads_advisory_when_switched_on(tracker):
-    sys = make_system()
+def test_room_control_reads_active_when_switched_on_and_nothing_is_paused(tracker):
+    sys = make_active()
 
-    sys.runner.set_enabled(True)
+    sys.runner.tick()
 
-    assert sensor_platform.RoomControlStatus(sys.runner).native_value == "advisory"
+    status = sensor_platform.RoomControlStatus(sys.runner)
+    assert status.native_value == "active"
+    assert status.extra_state_attributes["reason"] is None
+    assert status.extra_state_attributes["zones"]["Room A"]["status"] == "active"
 
 
 def test_suggestions_are_computed_with_the_switch_off(tracker):
@@ -570,14 +682,13 @@ def test_a_floor_held_zone_shows_its_current_damper_and_no_change(tracker):
     assert zone["reason"] == "airflow_floor"
 
 
-# AC4: no command reaches the client
+# #23 AC4, #24 AC2: with the switch off, no command reaches the client
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_no_command_reaches_the_client(tracker, enabled):
+def test_no_command_reaches_the_client_with_the_switch_off(tracker):
     sys = make_system()
     sys.runner.start()
-    sys.runner.set_enabled(enabled)
+    report_status(sys)
     for temperature in (25.0, 18.0, 26.0, 22.0):
         sys.clock.now += 400
         sys.states.set(ROOM_A, temperature)
@@ -585,7 +696,6 @@ def test_no_command_reaches_the_client(tracker, enabled):
         tracker.fire_timer()
     sys.client.aircons_by_id[0].status.set_point = 21.0
     tracker.fire_timer()
-    sys.runner.set_enabled(not enabled)
     sys.runner.stop()
 
     assert sys.client.commands == []
@@ -629,7 +739,8 @@ def test_the_switch_comes_back_on_after_a_restart(tracker):
     _restored(switch, SimpleNamespace(state="on"))
 
     assert switch.is_on is True
-    assert sys.runner.status == "advisory"
+    # No status has arrived since start-up yet (#24).
+    assert (sys.runner.status, sys.runner.reason.value) == ("paused", "waiting_for_status")
 
 
 def test_the_switch_comes_back_off_after_a_restart(tracker):
@@ -641,12 +752,14 @@ def test_the_switch_comes_back_off_after_a_restart(tracker):
     assert switch.is_on is False
 
 
-def test_turning_the_switch_on_and_off_changes_only_the_status(tracker):
+def test_turning_the_switch_on_and_off_changes_the_status(tracker):
     sys = make_system()
+    sys.runner.start()
+    report_status(sys)
     switch = switch_platform.RoomControlSwitch(sys.runner)
 
     asyncio.run(switch.async_turn_on())
-    assert (switch.is_on, sys.runner.status) == (True, "advisory")
+    assert (switch.is_on, sys.runner.status) == (True, "active")
     asyncio.run(switch.async_turn_off())
     assert (switch.is_on, sys.runner.status) == (False, "off")
 
@@ -794,3 +907,252 @@ def test_unloading_the_entry_stops_the_timer_and_the_listeners(tracker):
     assert asyncio.run(integration.async_unload_entry(hass, entry)) is True
 
     assert sorted(tracker.unsubscribed) == ["state", "timer"]
+
+
+# Issue #24 AC1: switched on, a recommended change is sent once, as a multiple of 5
+
+
+def test_switched_on_a_recommended_damper_change_is_sent_once(tracker):
+    sys = make_active()
+
+    warm_tick(sys)
+
+    assert sys.client.commands == [("set_damp", (85,))]
+    assert sys.hass.tasks == 1
+
+
+@pytest.mark.parametrize("step", [3, 7])
+def test_a_sent_damper_is_always_a_multiple_of_5(tracker, step):
+    sys = make_active(config=Config(step=step))
+
+    warm_tick(sys)  # the logic asks for 84
+
+    assert damper_sends(sys, 1) == [85]
+
+
+def test_a_change_that_rounds_to_the_current_damper_is_not_sent(tracker):
+    sys = make_active(config=Config(step=3, kp_cool=5.0))
+
+    warm_tick(sys, temperature=22.4)  # the logic asks for 51; 50 as a multiple of 5
+    assert (sys.runner.zones[1].suggested, sys.client.commands) == (51, [])
+    warm_tick(sys)  # not sent, so not rate limited
+
+    assert damper_sends(sys, 1) == [70]
+
+
+def test_a_sent_damper_is_not_sent_again_until_the_rate_limit_passes(tracker):
+    """No echo yet: the zone still reads 50, but the change was sent."""
+    sys = make_active()
+
+    warm_tick(sys)  # sent at 60 s
+    warm_tick(sys)
+    warm_tick(sys, seconds=180)  # 240 s after the send
+    assert damper_sends(sys, 1) == [85]
+    warm_tick(sys)  # 300 s after the send
+
+    assert len(damper_sends(sys, 1)) == 2
+
+
+# Issue #24 AC2: switch off, nothing sent
+
+
+def test_turning_the_switch_off_stops_all_changes(tracker):
+    sys = make_active()
+    warm_tick(sys)
+
+    sys.runner.set_enabled(False)
+    for _ in range(5):
+        warm_tick(sys, seconds=400, temperature=26.0)
+
+    assert sys.client.commands == [("set_damp", (85,))]
+
+
+# Issue #24 AC3: paused or starting up, nothing sent and the status says why
+
+
+def test_nothing_is_sent_while_disconnected_and_sends_resume_after(tracker):
+    sys = make_active()
+
+    sys.client.set_connected(False)
+    warm_tick(sys)
+    assert sys.client.commands == []
+    assert (sys.runner.status, sys.runner.reason.value) == ("paused", "disconnected")
+
+    sys.client.set_connected(True)
+    report_status(sys)
+    warm_tick(sys)
+    assert len(damper_sends(sys, 1)) == 1
+
+
+def test_nothing_is_sent_in_an_unserved_mode(tracker):
+    sys = make_active(mode=AcMode.DRY)
+
+    warm_tick(sys)
+    assert sys.client.commands == []
+    assert (sys.runner.status, sys.runner.reason.value) == ("paused", "mode_not_served")
+
+    sys.client.aircons_by_id[0].status.mode = AcMode.COOL
+    warm_tick(sys)
+    assert len(damper_sends(sys, 1)) == 1
+
+
+def test_a_restored_switch_sends_nothing_before_a_status_arrives(tracker):
+    sys = make_system()
+    sys.runner.start()
+    sys.states.set(ROOM_A, 25.0)
+    switch = switch_platform.RoomControlSwitch(sys.runner)
+
+    _restored(switch, SimpleNamespace(state="on"))
+    warm_tick(sys)
+    assert sys.client.commands == []
+    assert (sys.runner.status, sys.runner.reason.value) == ("paused", "waiting_for_status")
+
+    report_status(sys)
+    warm_tick(sys)
+    assert len(damper_sends(sys, 1)) == 1
+
+
+def test_a_reconnect_waits_for_a_fresh_aircon_and_zone_status(tracker):
+    sys = make_active()
+
+    sys.client.set_connected(False)
+    sys.client.set_connected(True)
+    warm_tick(sys)
+    assert sys.client.commands == []
+    assert (sys.runner.status, sys.runner.reason.value) == ("paused", "waiting_for_status")
+
+    report_status(sys, groups=False)
+    warm_tick(sys)
+    assert sys.client.commands == []
+
+    report_status(sys, aircon=False)
+    warm_tick(sys)
+    assert len(damper_sends(sys, 1)) == 1
+
+
+def test_start_up_waits_for_a_numeric_room_temperature_then_trusts_it(tracker):
+    """Change-only sensors can stay silent after a restart: a numeric state
+    the stale check accepts is enough, without waiting for a new report."""
+    sys = make_active()
+
+    warm_tick(sys, temperature="unavailable")
+    assert sys.client.commands == []
+    assert (sys.runner.status, sys.runner.reason.value) == ("paused", "sensor_stale")
+
+    sys.clock.now += 60
+    sys.states.set(ROOM_A, 25.0, age=2 * 3600)
+    sys.runner.tick()
+    assert len(damper_sends(sys, 1)) == 1
+
+
+# Issue #24 AC4: manual change wins
+
+
+def test_the_runners_own_change_does_not_hold_the_zone(tracker):
+    sys = make_active()
+    warm_tick(sys)
+
+    echo(sys)
+    warm_tick(sys)
+
+    assert sys.runner.zones[1].reason.value != "manual_hold"
+    assert sys.runner.status == "active"
+
+
+def test_a_damper_changed_by_hand_holds_the_zone_then_control_resumes(tracker):
+    sys = make_active(manual_hold=600.0)
+    warm_tick(sys)  # 60 s: sends 85
+    echo(sys)
+    warm_tick(sys)
+
+    set_damper(sys, 1, 60)  # changed on the console
+    warm_tick(sys)  # 180 s: held until 780 s
+    status = sensor_platform.RoomControlStatus(sys.runner)
+    assert (status.native_value, status.extra_state_attributes["reason"]) == ("paused", "manual_hold")
+    zone = status.extra_state_attributes["zones"]["Room A"]
+    assert (zone["status"], zone["reason"], zone["current_damper"]) == ("paused", "manual_hold", 60)
+
+    for _ in range(8):  # to 660 s
+        warm_tick(sys)
+    assert damper_sends(sys, 1) == [85]
+
+    warm_tick(sys, seconds=120)  # 780 s: the hold is over
+    # Control starts afresh from the damper set by hand: 60 plus the proportional step.
+    assert damper_sends(sys, 1) == [85, 90]
+
+
+def test_a_damper_changed_while_the_switch_is_off_does_not_hold_the_zone(tracker):
+    sys = make_system()
+    sys.runner.start()
+    report_status(sys)
+    sys.runner.tick()
+
+    set_damper(sys, 1, 70)
+    sys.runner.tick()
+    sys.runner.set_enabled(True)
+    warm_tick(sys)
+
+    assert len(damper_sends(sys, 1)) == 1
+
+
+def test_turning_the_switch_off_ends_a_manual_hold(tracker):
+    sys = make_active()
+    set_damper(sys, 1, 70)
+    warm_tick(sys)
+    assert sys.runner.zones[1].reason.value == "manual_hold"
+
+    sys.runner.set_enabled(False)
+
+    assert sys.runner.zones[1].reason.value != "manual_hold"
+
+
+def test_a_held_zone_still_counts_towards_the_airflow_floor(tracker):
+    sys = make_active(zones={1: ZoneSettings(sensor=ROOM_A, target=22.0),
+                             2: ZoneSettings(sensor=ROOM_B, target=22.0)})
+    set_damper(sys, 2, 80)  # Room B changed by hand
+    sys.states.set(ROOM_B, 22.0)
+
+    warm_tick(sys, temperature=20.0)  # Room A 2 °C under target: it wants less air
+
+    assert sys.runner.zones[2].reason.value == "manual_hold"
+    assert damper_sends(sys, 1) == [30]
+    assert damper_sends(sys, 2) == []
+
+
+# Issue #24 AC5: a failed send
+
+
+def test_a_failed_send_is_logged_once_and_retried_on_a_later_tick(tracker, caplog):
+    sys = make_active()
+    sys.client.fail_sends = True
+
+    with caplog.at_level(logging.WARNING):
+        warm_tick(sys)  # 60 s: fails, and doesn't raise
+        for _ in range(4):  # to 300 s
+            warm_tick(sys)
+        assert len(damper_sends(sys, 1)) == 1
+        warm_tick(sys)  # 360 s: a later tick tries again
+
+    assert len(damper_sends(sys, 1)) == 2
+    warnings = [r for r in caplog.records
+                if r.name == runner_module.__name__ and r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+
+
+# Issue #24 AC6: no zone is turned on or off
+
+
+def test_the_runner_only_sets_dampers_and_leaves_an_off_zone_alone(tracker):
+    sys = make_active()
+    for temperature in (25.0, 18.0, 26.0, 19.0):
+        warm_tick(sys, seconds=400, temperature=temperature)
+        echo(sys)
+    sent = len(sys.client.commands)
+
+    sys.client.groups_by_id[1].status.power = GroupPower.OFF
+    for temperature in (25.0, 18.0):
+        warm_tick(sys, seconds=400, temperature=temperature)
+
+    assert sent > 0
+    assert len(sys.client.commands) == sent
+    assert {name for name, _ in sys.client.commands} == {"set_damp"}
