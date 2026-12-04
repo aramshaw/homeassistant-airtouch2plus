@@ -22,6 +22,8 @@ The integration finds the aircon and its zones, and puts their entities on the a
 
 `<zone>` is the zone's name from the controller. Until the name arrives it shows as `Group <n>`.
 
+In Home Assistant's entity lists, `TCP connection`, `TCP connection uptime`, `Room control`, `Room control status` and `Suggested set-point` show with the device name in front, for example `AC <aircon name> Room control`. The others show as listed.
+
 | Area | Entity | Type | What it does |
 |---|---|---|---|
 | Aircon | `AC <aircon name>` | climate | On/off, mode, fan speed and set-point. The set-point moves in whole degrees; the current temperature shows in tenths. |
