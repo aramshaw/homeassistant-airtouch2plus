@@ -216,7 +216,7 @@ def test_only_mapped_room_sensors_are_watched(tracker):
 def test_a_stale_room_sensor_pauses_room_control_with_the_reason(tracker):
     sys = make_system()
     sys.runner.set_enabled(True)
-    sys.states.set(ROOM_A, 25.0, age=3600)
+    sys.states.set(ROOM_A, 25.0, age=7 * 3600)
 
     sys.runner.tick()
 
@@ -243,6 +243,17 @@ def test_a_sensor_reporting_an_unchanged_value_is_not_stale(tracker):
     sys.runner.set_enabled(True)
     sys.states.set(ROOM_A, 22.0, age=3600)
     sys.states.get(ROOM_A).last_reported = datetime.fromtimestamp(sys.clock.now, timezone.utc)
+
+    sys.runner.tick()
+
+    assert sys.runner.status == "advisory"
+
+
+# Issue #68: a numeric sensor that has been quiet for three hours is still trusted
+def test_a_numeric_sensor_quiet_for_three_hours_is_not_stale(tracker):
+    sys = make_system()
+    sys.runner.set_enabled(True)
+    sys.states.set(ROOM_A, 22.0, age=3 * 3600)
 
     sys.runner.tick()
 

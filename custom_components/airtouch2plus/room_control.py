@@ -55,6 +55,9 @@ class Reason(Enum):
     HOLDING = "holding"
 
 
+OLD_STALE_AFTER = 900.0  # the default before #68; a stored 900 means "never changed"
+
+
 @dataclass(frozen=True)
 class Config:
     """Tuning. Conservative placeholders until the options screen sets them.
@@ -71,7 +74,9 @@ class Config:
     step: int = 5  # damper %
     zone_min: int = 30  # damper %
     airflow_floor: int = 100  # total damper % across zones that are on
-    stale_after: float = 900.0  # seconds
+    # A backstop for a sensor that is still "available" but silent. Sensors
+    # that report only on change can be quiet for hours in a steady room.
+    stale_after: float = 21600.0  # seconds
     short_threshold: float = 1.0  # °C beyond target, the wrong way, that counts as short
     short_time: float = 1200.0  # seconds a room must stay short
     satisfied_time: float = 1200.0  # seconds every room must stay satisfied
@@ -192,6 +197,8 @@ def config_from_options(options: Mapping) -> Settings:
         for f in fields(Config)
         if f.name in options
     }
+    if tuning.get("stale_after") == OLD_STALE_AFTER:
+        del tuning["stale_after"]  # saved as the old default: use the new one (#68)
     zones = {
         int(zone_id): ZoneSettings(
             sensor=values.get(CONF_SENSOR),
