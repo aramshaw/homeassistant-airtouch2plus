@@ -4,6 +4,8 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-04
+
 ### Added
 - **With the Room control switch on, room control now moves the zone dampers itself** (#24). Before, it only suggested damper settings and you had to apply them. Now each suggested change is sent to its zone as a multiple of 5%, and one change can move a damper several steps at once. A zone gets at most one change every 5 minutes by default, except when the zones that are on add up to less than the minimum total airflow: then room control opens controlled zones further straight away, so a zone can change again within a minute. It only ever sets dampers: it never turns a zone on or off, and the set-point stays a suggestion. Nothing is sent while the switch is off, or while the aircon is off, disconnected or in a mode room control doesn't serve. A room sensor that is unavailable pauses only its own zone. After a restart, reload or reconnect it waits for a fresh status from the controller first, which can take up to 4 minutes. If you change a controlled zone's damper on the console or the app while the switch is on, room control leaves that zone alone for the "manual change wins for" time. A restart or reload ends that hold early, and so does saving any setting other than a zone target. The Room control status sensor now reads active while it is driving the dampers, and paused with the reason (for example manual_hold or waiting_for_status) when it isn't. Turning the switch off stops all changes and ends any manual hold.
 
