@@ -4,6 +4,8 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-04
+
 ### Added
 - **Each room-controlled zone has a target temperature you can set from a dashboard or automation** (#54). Before, a zone's room control target could only be changed in the integration's Configure screen, and saving there reconnected to the controller. Now every zone with a room sensor has a `<zone> target temperature` number on the aircon device (16-30 °C, 0.5 °C steps). It shows the same value as the Configure screen and changes with it. Changing a target, from the number or the Configure screen, takes effect at once without reconnecting. Other Configure changes still reload the integration as before.
 
