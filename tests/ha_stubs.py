@@ -237,7 +237,8 @@ def install() -> None:
     _module("homeassistant.helpers.device_registry", async_get=lambda hass: None)
     _module("homeassistant.helpers.entity", DeviceInfo=dict)
     _module("homeassistant.helpers.entity_registry", async_get=lambda hass: None,
-            async_entries_for_device=lambda *a, **k: [])
+            async_entries_for_device=lambda *a, **k: [],
+            async_entries_for_config_entry=lambda *a, **k: [])
     _module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
     _module("homeassistant.helpers.restore_state", RestoreEntity=_RestoreEntity)
     # Each returns its unsubscribe callable, as in HA.

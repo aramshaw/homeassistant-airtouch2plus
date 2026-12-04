@@ -121,6 +121,7 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
     def __init__(self) -> None:
         self._zones: dict[str, dict[str, Any]] = {}
         self._labels: dict[int, str] = {}  # the zones form's labels, kept for the submit
+        self._shown_targets: dict[int, float] = {}  # the targets it showed, to spot edits
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         return await self.async_step_zones()
@@ -134,9 +135,16 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             # Reuse the labels the form was built with: names can arrive from
             # the controller between showing and saving (#36).
+            # A target left as the form showed it keeps the stored value, read
+            # now: the number or a schedule may have changed it since the form
+            # opened (#56). An edited target wins.
+            stored = config_from_options(self.config_entry.options).zones
             self._zones = {}
             for zone_id, label in self._labels.items():
-                zone: dict[str, Any] = {CONF_TARGET: user_input[f"{label} target"]}
+                target = user_input[f"{label} target"]
+                if zone_id in self._shown_targets and float(target) == float(self._shown_targets[zone_id]):
+                    target = stored.get(zone_id, ZoneSettings()).target
+                zone: dict[str, Any] = {CONF_TARGET: target}
                 if user_input.get(f"{label} sensor"):
                     zone[CONF_SENSOR] = user_input[f"{label} sensor"]
                 self._zones[str(zone_id)] = zone
@@ -144,9 +152,11 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
 
         self._labels = zone_labels(client.groups_by_id)
         saved = config_from_options(self.config_entry.options).zones
+        self._shown_targets = {}
         schema: dict[Any, Any] = {}
         for zone_id, label in self._labels.items():
             zone_settings = saved.get(zone_id, ZoneSettings())
+            self._shown_targets[zone_id] = zone_settings.target
             # A suggested value, not a default, so the sensor can be cleared.
             schema[vol.Optional(f"{label} sensor", description={"suggested_value": zone_settings.sensor})] = (
                 SENSOR_SELECTOR

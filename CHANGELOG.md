@@ -8,6 +8,8 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 - **Each room-controlled zone has a target temperature you can set from a dashboard or automation** (#54). Before, a zone's room control target could only be changed in the integration's Configure screen, and saving there reconnected to the controller. Now every zone with a room sensor has a `<zone> target temperature` number on the aircon device (16-30 °C, 0.5 °C steps). It shows the same value as the Configure screen and changes with it. Changing a target, from the number or the Configure screen, takes effect at once without reconnecting. Other Configure changes still reload the integration as before.
 
 ### Fixed
+- **Clearing a zone's room sensor now removes its room control entities** (#56). Before, the zone's suggested damper sensor and target number stayed in Home Assistant as "no longer provided" until you deleted them. Now they are removed when the integration reloads, and come back with the same IDs if you map a sensor again.
+- **Saving the room control settings no longer undoes a target set from the number while the form was open** (#56). Before, the form saved every zone's target as it first showed it, so a change from the number or an automation was lost. Now a target you didn't edit in the form keeps its current value, and one you edited is saved.
 - **Zones with the same name now both show in the Room control status sensor** (#48). Before, if two zones had the same name, only one of them appeared in the sensor's zones attribute and the other's advice was hidden. Now both appear, with the zone number added to the name, the same way the options screen labels them.
 
 ## [0.6.1] - 2026-12-03
