@@ -36,8 +36,8 @@ async def async_setup_entry(
     """
     client: At2PlusClient = hass.data[DOMAIN][config_entry.entry_id]
     async_add_entities([AirTouchConnectionUptime(client)])
-    # Room control's advisory sensors (#23). Options changes reload the entry,
-    # so the controlled zones are fixed here.
+    # Room control's advisory sensors (#23). A sensor change in the options
+    # reloads the entry, so the controlled zones are fixed here.
     runner: RoomControlRunner = config_entry.runtime_data
     async_add_entities([
         RoomControlSuggestedSetpoint(runner),

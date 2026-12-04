@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -19,7 +20,7 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .const import DOMAIN
-from .room_control import config_from_options, only_targets_changed
+from .room_control import Settings, config_from_options, only_targets_changed
 from .room_control_runner import RoomControlRunner
 from .zone_migration import migrate_zone_devices
 
@@ -33,6 +34,9 @@ PLATFORMS: list[Platform] = [
 # How long setup waits for each aircon's capabilities (model name, modes, fan
 # speeds) before loading the platforms without them (#15).
 ABILITY_WAIT_SECONDS = 10
+
+# The per-zone room control entities: the suggested damper and the target.
+_ROOM_CONTROL_ZONE_ENTITY = re.compile(r"^at2plus_group_(\d+)_room_control_(?:damper|target)$")
 
 
 async def _wait_for_abilities(client: At2PlusClient) -> None:
@@ -80,6 +84,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
         except Exception:
             _LOGGER.exception("Could not move AirTouch zones onto the aircon device")
+        # Zones whose room sensor was cleared no longer get room control
+        # entities; drop the ones left behind (#56). Housekeeping only.
+        try:
+            _remove_uncontrolled_room_control_entities(hass, entry, entry.runtime_data.settings)
+        except Exception:
+            _LOGGER.exception("Could not remove room control entities of uncontrolled zones")
         # Last, so a failed setup leaves no room control timer or listener.
         entry.runtime_data.start()
     except BaseException:
@@ -91,6 +101,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise
 
     return True
+
+
+def _remove_uncontrolled_room_control_entities(
+    hass: HomeAssistant, entry: ConfigEntry, settings: Settings
+) -> None:
+    """Remove this entry's room control damper and target entities for zones
+    that have no room sensor (#56). Mapping a sensor again brings them back
+    with the same unique IDs. Nothing else is touched."""
+    registry = er.async_get(hass)
+    for registered in er.async_entries_for_config_entry(registry, entry.entry_id):
+        match = _ROOM_CONTROL_ZONE_ENTITY.match(registered.unique_id or "")
+        if match and int(match.group(1)) not in settings.controlled_zones:
+            registry.async_remove(registered.entity_id)
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
