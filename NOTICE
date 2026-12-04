@@ -1,0 +1,11 @@
+Licence scope
+
+The MIT licence in LICENSE covers:
+- this fork's own changes
+- the bundled library in custom_components/airtouch2plus/airtouch2, which is MIT upstream (https://github.com/nathanvdh/airtouch2-python). Its own licence is in that folder.
+
+It does not cover code taken from these two repos, which have no licence file:
+- https://github.com/nathanvdh/homeassistant-airtouch2plus, the upstream integration this repo forks
+- https://github.com/slippery-carrot/Airtouch2Plus-Home-Assistant-Integration, which the v0.5.0 connection rewrite took code from
+
+Code from those repos stays under its authors' terms.

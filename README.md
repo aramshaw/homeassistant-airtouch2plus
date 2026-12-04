@@ -31,3 +31,11 @@ This integration is not available in Home Assistant by default — install it vi
 1. In HACS, add `https://github.com/aramshaw/homeassistant-airtouch2plus` as a [custom repository](https://www.hacs.xyz/docs/faq/custom_repositories) (type: **Integration**), then download it.
 2. In the HA UI go to "Settings" → "Devices & Services" → "+ Add integration" and search for "airtouch2plus".
 3. Enter the host address (IP) of your AirTouch 2+ system — and that's it.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Licence
+
+MIT for this fork's changes and the bundled library; see [LICENSE](LICENSE) and [NOTICE](NOTICE) for what it doesn't cover.
