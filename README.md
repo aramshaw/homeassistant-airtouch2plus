@@ -34,20 +34,20 @@ In Home Assistant's entity lists, `TCP connection`, `TCP connection uptime`, `Ro
 | Connection | `TCP connection` | binary sensor | On while the integration is connected to the controller. |
 | Connection | `TCP connection uptime` | sensor | Seconds since the current connection started. 0 while disconnected. |
 | Room control | `Room control` | switch | Turns room control on or off. Off on a fresh install; kept across restarts. |
-| Room control | `Room control status` | sensor | `off`, `advisory` or `paused`, with the reason and each zone's advice in its attributes. |
+| Room control | `Room control status` | sensor | `off`, `active` or `paused`, with the reason and each zone's advice in its attributes. |
 | Room control | `Suggested set-point` | sensor | The aircon set-point room control suggests, or the current one when it suggests no change. |
-| Room control | `<zone> suggested damper` | sensor | The damper room control suggests for the zone, or the current one when it suggests no change. Only for zones with a room sensor. |
+| Room control | `<zone> suggested damper` | sensor | The damper room control suggests for the zone, or the current one when it suggests no change. While the status reads `active`, room control sends it. Only for zones with a room sensor. |
 | Room control | `<zone> target temperature` | number | The zone's target, 16-30 °C in 0.5 °C steps. Only for zones with a room sensor. |
 
 The climate entity offers the modes and fan speeds the aircon reports. The aircon has one set-point and one mode for the whole house.
 
 ## Room control
 
-Room control uses a temperature sensor in each room to decide each zone's damper. Rooms short of their target (too warm when cooling, too cool when heating) get more air, and rooms past it get less. If dampers alone can't get a room to its target, it nudges the aircon's single set-point a degree at a time, then moves it back once every room is satisfied.
+Room control uses a temperature sensor in each room to decide each zone's damper. Rooms short of their target (too warm when cooling, too cool when heating) get more air, and rooms past it get less. If dampers alone can't get a room to its target, it suggests nudging the aircon's single set-point a degree at a time, and moving it back once every room is satisfied.
 
-**It is advisory only.** It shows what it would do, in the suggested damper, suggested set-point and status sensors, and sends nothing to the aircon. Dampers and the set-point change only when you change them. Use the suggestions to judge it against your own settings.
+**With the `Room control` switch on, it moves the zone dampers.** Each damper it sends is a multiple of 5%. It only ever sets dampers: it never turns a zone on or off. The set-point stays a suggestion, shown in the `Suggested set-point` sensor; only you change it. Turning the switch off stops all changes. With the switch off it still shows what it would do, in the suggested damper, suggested set-point and status sensors, and sends nothing.
 
-Planned: room control moving the dampers ([#24](https://github.com/aramshaw/homeassistant-airtouch2plus/issues/24)) and the set-point ([#25](https://github.com/aramshaw/homeassistant-airtouch2plus/issues/25)) when it is switched on.
+Planned: room control moving the set-point ([#25](https://github.com/aramshaw/homeassistant-airtouch2plus/issues/25)) when it is switched on.
 
 ### Set it up
 
@@ -56,7 +56,14 @@ Planned: room control moving the dampers ([#24](https://github.com/aramshaw/home
 3. On the second page, set the tuning. The defaults suit most homes; see [the tuning reference](docs/room-control.md).
 4. Turn on the `Room control` switch.
 
-The suggestions update every minute and whenever a room sensor changes, with the switch on or off. The switch changes the status from `off` to `advisory` or `paused`.
+The suggestions update every minute and whenever a room sensor changes, with the switch on or off. Turning the switch on changes the status from `off` to `active`, or `paused` with the reason. After a restart, reload or reconnect it reads `paused` with `waiting_for_status` until the controller sends a fresh status, which can take up to 4 minutes, and nothing is sent before then.
+
+### How the dampers move
+
+- Each zone gets at most one damper change every 5 minutes by default (the minimum time between damper changes in the tuning), except when the airflow floor opens it (see [Limits](#limits)).
+- One change can move a damper several 5% steps at once.
+- If you change a controlled zone's damper on the console or the app while the switch is on, room control leaves that zone alone for an hour by default (the "manual change wins for" setting), then carries on from where you left it. A restart or reload of the integration ends the hold early, and so does saving any setting other than a zone target. Turning the switch off also ends it.
+- A zone whose room sensor is unavailable, or quiet for too long, is left alone. The other zones carry on.
 
 Change a target from the `<zone> target temperature` number, a dashboard, an automation or a schedule. It shows the same value as the Configure screen, and a change takes effect at once. Any other Configure change reloads the integration, which reconnects to the controller.
 
@@ -71,19 +78,21 @@ Change a target from the `<zone> target temperature` number, a dashboard, an aut
 
 - One set-point and one mode serve the whole house. If one room needs heating and another cooling, room control can't satisfy both. It works within the aircon's current mode.
 - It works in cool and heat, and in auto once the aircon has picked cooling or heating. In dry, fan, or auto before it picks, it pauses.
-- It never suggests a damper below the lowest damper setting (30% by default). If the zones that are on add up to less than 100% between them, it suggests opening the controlled zones further, to protect the aircon.
+- It never suggests a damper below the lowest damper setting (30% by default). If the zones that are on add up to less than 100% between them, it opens the controlled zones further, to protect the aircon. This doesn't wait for the minimum time between damper changes, so a zone can change again within a minute.
 - The suggestions and status cover the first aircon the controller reports.
 
 ### Paused
 
-The status shows `paused`, with a `reason` attribute, when it can't advise on any zone:
+With the switch on, the status shows `paused`, with a `reason` attribute, when it can't control any zone:
 
 - `disconnected`: the controller connection is down.
 - `aircon_off`: the aircon is off.
 - `mode_not_served`: the aircon is in dry, fan, or auto before it has picked cooling or heating.
 - `zone_off`: every controlled zone is off.
 - `sensor_stale`: every controlled zone's room sensor is unavailable, unknown or not a number, or hasn't reported for 6 hours (adjustable up to 24 hours in the tuning).
-- `no_rooms`: no zone can be advised on, for different reasons, or no zone has a room sensor.
+- `manual_hold`: every controlled zone's damper was changed by hand within the "manual change wins for" time.
+- `waiting_for_status`: after a restart, reload or reconnect, until the controller sends a fresh status (up to 4 minutes after a restart).
+- `no_rooms`: no zone can be controlled, for different reasons, or no zone has a room sensor.
 
 ## Connection handling
 

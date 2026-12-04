@@ -26,8 +26,9 @@ async def async_setup_entry(
 
 class RoomControlSwitch(SwitchEntity, RestoreEntity):
     """Turns room control on or off. Off on a fresh install; keeps its state
-    across restarts. For now room control is advisory: on changes only the
-    status, and nothing is sent to the aircon."""
+    across restarts. On, room control sets the zone dampers (#24); the
+    set-point stays a suggestion. Restoring to on sends nothing until a fresh
+    status has arrived."""
 
     _attr_should_poll = False
     _attr_has_entity_name = True

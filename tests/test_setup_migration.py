@@ -37,6 +37,9 @@ class FakeClient:
         self.aircons_by_id = {0: FakeAircon()}
         self.groups_by_id = {0: object(), 1: object(), 2: object()}
 
+    def add_connection_callback(self, callback):
+        return lambda: None
+
     async def connect(self):
         return True
 
