@@ -280,8 +280,10 @@ class RoomControlRunner:
     async def _async_set_damp(self, zone_id: int, group, value: int) -> None:
         """A failed send is logged once until a send succeeds, and not
         retried here: the rate limit lets a later tick try again. A failed
-        send never reaches the controller, so no echo of it can come: its
-        record goes, and a change to that value is a manual change."""
+        send usually doesn't reach the controller, so its record goes and a
+        change to that value is a manual change. If it did reach it, its echo
+        starts a hold: the fail-safe outcome. The record goes only if it still
+        holds this send's value: a newer send to the zone keeps its own."""
         try:
             await group.set_damp(value)
         except Exception as err:

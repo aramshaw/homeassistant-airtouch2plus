@@ -31,13 +31,14 @@ A zone's target defaults to 22 °C.
 
 The `<zone> suggested damper` sensor, and each zone in the `Room control status` sensor's `zones` attribute, carry `status`, `reason`, `change_suggested`, `suggested_damper` and `current_damper`.
 
-A zone's `status` is `active` while room control drives its damper, `paused` when it can't control the zone, and `advisory` while the switch is off or, with it on, while waiting for a fresh status after a restart, reload or reconnect.
+A zone's `status` is `active` while room control drives its damper, `paused` when it can't control the zone, and otherwise `advisory` while the switch is off or, with it on, while waiting for a fresh status after a restart, reload or reconnect.
 
 Zone reasons when not paused:
 
 - `adjusted`: a damper change is suggested.
 - `in_deadband`: the room is within the deadband of its target.
 - `within_step`: the room is off target, but the damper it needs rounds to the current one.
+- `rate_limited`: a damper change is due, but room control sent the zone a damper change within the minimum time between damper changes.
 - `airflow_floor`: the damper is raised, or kept from dropping, to keep the total across zones that are on up to the minimum. `change_suggested` shows whether that moves it from the current setting.
 
 Zone reasons when paused: `disconnected`, `aircon_off`, `mode_not_served`, `zone_off` (the zone is off), `sensor_stale` (the room sensor is unavailable, unknown or not a number, or quiet for longer than the setting above) and `manual_hold` (the zone's damper was changed by hand within the "manual change wins for" time).
