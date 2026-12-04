@@ -7,10 +7,10 @@ AC2 "clearing a zone's sensor removes its room control entities, others untouche
     -> unit (setup through the stand-ins, fake entity registry)
 AC3 "a target changed while the zones form is open survives an unedited save; an edit wins"
     -> unit (options flow through the stand-ins)
-AC6 "a target changed while the tuning page is open survives; an edited target is saved as typed"
-    -> unit (options flow through the stand-ins)
 AC4 "no other unique ID changes" -> unit (only the two room control patterns are removed)
 AC5 "gate passes" -> the gate itself
+AC6 "a target changed while the tuning page is open survives; an edited target is saved as typed"
+    -> unit (options flow through the stand-ins)
 """
 import asyncio
 from types import SimpleNamespace
@@ -247,6 +247,20 @@ def test_an_edited_target_is_saved_as_typed_even_if_the_stored_one_changed_later
     options = saved_options()
     flow = options_flow(options)
     run(flow.async_step_init())
+    run(flow.async_step_zones({"Lounge target": 21.0, "Study target": 24.0, "Group 2 target": 25.0}))
+    options[CONF_ZONES]["1"][CONF_TARGET] = 19.5
+
+    saved = run(flow.async_step_tuning(tuning_input()))["data"]
+
+    assert saved[CONF_ZONES]["1"][CONF_TARGET] == 24.0
+
+
+def test_a_zone_left_unedited_on_one_pass_is_saved_as_typed_when_edited_on_the_next():
+    options = saved_options()
+    flow = options_flow(options)
+    run(flow.async_step_init())
+    run(flow.async_step_zones({"Lounge target": 21.0, "Study target": 23.0, "Group 2 target": 25.0}))
+    run(flow.async_step_zones(None))  # back to the zones page on the same flow
     run(flow.async_step_zones({"Lounge target": 21.0, "Study target": 24.0, "Group 2 target": 25.0}))
     options[CONF_ZONES]["1"][CONF_TARGET] = 19.5
 
