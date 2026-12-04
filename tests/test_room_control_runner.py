@@ -1139,6 +1139,18 @@ def test_a_failed_send_is_logged_once_and_retried_on_a_later_tick(tracker, caplo
     assert len(warnings) == 1
 
 
+def test_a_console_change_to_the_value_of_a_failed_send_holds_the_zone(tracker):
+    """A failed send never reaches the controller, so no echo of it can come."""
+    sys = make_active()
+    sys.client.fail_sends = True
+    warm_tick(sys)  # 60 s: 85 fails
+
+    set_damper(sys, 1, 85)  # changed on the console, to the same value
+    warm_tick(sys)
+
+    assert sys.runner.zones[1].reason.value == "manual_hold"
+
+
 # Issue #24 AC6: no zone is turned on or off
 
 
