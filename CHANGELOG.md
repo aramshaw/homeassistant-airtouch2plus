@@ -4,6 +4,9 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Fixed
+- **The integration's "Report an issue" and documentation links now go to this project** (#63). Before, "Report an issue" opened the upstream project's tracker, which can't act on reports for this fork, and the documentation link opened Home Assistant's page for the core AirTouch 2 integration. Now both open this repository.
+
 ## [0.6.2] - 2026-12-04
 
 ### Added
