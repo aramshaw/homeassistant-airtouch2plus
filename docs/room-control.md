@@ -15,7 +15,7 @@ The second page of **Configure**. Times are in seconds unless marked otherwise.
 | Deadband (°C either side of the target) | 0.3 | A room this close to its target gets no damper change. |
 | Minimum time between damper changes to a zone (seconds) | 300 | With the switch on, a zone gets at most one damper change in this time. The airflow floor (below) doesn't wait for it. |
 | Damper step (%) | 5 | Suggested dampers are multiples of this. A damper room control sends is always a multiple of 5, whatever this setting is. |
-| Lowest damper setting (%) | 30 | No suggested damper goes below this. |
+| Lowest damper setting (%) | 30 | No suggested damper goes below this. Room control never suggests or sends less than 5%, even with this set to 0: a 0% damper may close the zone, and room control never turns a zone off. |
 | Minimum total damper across zones that are on (%) | 100 | If the zones that are on add up to less, controlled zones are opened further, the one furthest from its target first. With the switch on this is sent straight away, without waiting for the minimum time between damper changes. |
 | Ignore a room sensor that hasn't reported for (seconds) | 21600 (6 hours) | A sensor this quiet counts as stale and its zone is paused. Range 60 to 86400 (24 hours). Sensors that only report on change can be silent for hours. A sensor that is unavailable, unknown or not a number is stale straight away. A saved 900, the old default, is read as the new default. |
 | A room is short when it is this far past its target, the wrong way (°C) | 1.0 | With its damper fully open, a room this far off target is short. |

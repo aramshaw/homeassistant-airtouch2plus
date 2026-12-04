@@ -65,6 +65,14 @@ _MODES = {AcMode.COOL: Mode.COOL, AcMode.AUTO_COOL: Mode.COOL,
           AcMode.HEAT: Mode.HEAT, AcMode.AUTO_HEAT: Mode.HEAT}
 
 
+def _damper_to_send(damper: int) -> int:
+    """The damper as room control sends it: a multiple of the controller's
+    step, and never below one step. The options screen allows a zone minimum
+    of 0, and a 0% damper may close the zone: room control never turns a
+    zone off."""
+    return max(DAMPER_STEP, DAMPER_STEP * round(damper / DAMPER_STEP))
+
+
 @dataclass(frozen=True)
 class ZoneAdvice:
     """`suggested` is the recommended damper, or the current one when the
@@ -263,11 +271,10 @@ class RoomControlRunner:
         return {z for z in self._hold_until if z in groups and z in self.settings.controlled_zones}
 
     def _send_damper(self, zone: Zone, damper: int) -> bool:
-        """Send one zone's new damper, as a multiple of the controller's step.
-        Only the damper: the zone's power is left as it is. Returns whether
-        anything was sent. The zone minimum is a multiple of 5 (the options
-        screen's step), so rounding never takes a damper below it."""
-        value = DAMPER_STEP * round(damper / DAMPER_STEP)
+        """Send one zone's new damper, as `_damper_to_send` gives it. Only
+        the damper: the zone's power is left as it is. Returns whether
+        anything was sent."""
+        value = _damper_to_send(damper)
         if value == zone.damper:
             return False
         group = self.client.groups_by_id[zone.zone_id]
