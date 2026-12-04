@@ -4,6 +4,11 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Fixed
+- **Room control no longer pauses steady rooms whose sensor only reports on change** (#68). Before, a room sensor that stayed quiet for 15 minutes was paused as "sensor stale", and many battery sensors go quiet for an hour or two when the room is steady, so those rooms dropped out when control mattered most. Now a quiet sensor is only ignored after 6 hours (adjustable up to 24 hours), and a sensor that is unavailable or unknown is still ignored straight away. Saved settings that still hold the old 15 minute default pick up the new one. Any other value you saved is kept.
+
+## [0.6.2] - 2026-12-04
+
 ### Added
 - **Each room-controlled zone has a target temperature you can set from a dashboard or automation** (#54). Before, a zone's room control target could only be changed in the integration's Configure screen, and saving there reconnected to the controller. Now every zone with a room sensor has a `<zone> target temperature` number on the aircon device (16-30 °C, 0.5 °C steps). It shows the same value as the Configure screen and changes with it. Changing a target, from the number or the Configure screen, takes effect at once without reconnecting. Other Configure changes still reload the integration as before.
 

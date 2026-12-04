@@ -45,6 +45,9 @@
                     "step": "Damper step (%)",
                     "zone_min": "Lowest damper setting (%)"
                 },
+                "data_description": {
+                    "stale_after": "Sensors that only report on change can be silent for hours. A sensor that is unavailable is ignored straight away."
+                },
                 "description": "The defaults suit most homes. Times are in seconds unless marked otherwise.",
                 "title": "Room control: tuning"
             },

@@ -39,7 +39,7 @@ TUNING_RANGES: dict[str, tuple[float, float, float | str]] = {
     "step": (1, 25, 1),
     "zone_min": (0, 100, 5),
     "airflow_floor": (0, 1000, 5),
-    "stale_after": (60, 7200, 1),
+    "stale_after": (60, 86400, 1),
     "short_threshold": (0.1, 5, 0.1),
     "short_time": (0, 7200, 1),
     "satisfied_time": (0, 7200, 1),
