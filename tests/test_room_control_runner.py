@@ -41,6 +41,8 @@ PM: no move back while any damper is above the near-minimum setting -> unit
 Coordinator: a late echo, or one after a resend, is not a manual change -> unit
 Coordinator: switching off while disconnected restores the baseline after a fresh status -> unit
 Coordinator: after a restart the baseline is the saved one, not room control's own move -> unit
+Verify: a resend starts the 5-minute echo wait again -> unit
+Verify: the echo wait doesn't run while disconnected or waiting for a fresh status -> unit
 """
 import asyncio
 import logging
@@ -1465,6 +1467,74 @@ def test_after_a_pause_a_change_by_hand_to_the_unechoed_value_is_manual(tracker)
     sys.client.aircons_by_id[0].status.power = AcPower.ON
     set_setpoint(sys, 23)  # changed on the console as it comes back on
     run(sys, 60)
+
+    assert sys.runner.baseline == 23
+    assert sys.runner.setpoint.reason.value == "manual_hold"
+
+
+def test_a_resend_starts_the_echo_wait_again(tracker):
+    """23 is sent three times, a minute apart, then given up. The echo seen
+    over 5 minutes after the first send, but within 5 minutes of the last,
+    is still room control's own."""
+    sys = make_short()
+    run(sys, SHORT + 120)  # 23 sent, then again 60 and 120 s later
+    assert setpoints_sent(sys) == [23, 23, 23]
+    run(sys, 240)  # given up; 360 s after the first send
+
+    set_setpoint(sys, 23)
+    run(sys, 30, every=30)  # 390 s after the first send, 270 s after the last
+
+    assert sys.runner.baseline == 24
+    assert sys.runner.setpoint.reason.value != "manual_hold"
+
+
+def _landed_during_a_long_disconnect(sys):
+    """10 minutes without the controller, then the first fresh status shows
+    the 23 sent just before the link dropped."""
+    run(sys, 600)
+    sys.client.set_connected(True)
+    set_setpoint(sys, 23)
+    report_status(sys)
+
+
+def test_a_send_that_landed_before_a_long_disconnect_is_still_room_controls_own(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+
+    _landed_during_a_long_disconnect(sys)
+    run(sys, 60)
+
+    assert sys.runner.baseline == 24
+    assert sys.runner.setpoint.reason.value != "manual_hold"
+
+
+def test_switched_off_in_a_long_disconnect_the_baseline_goes_back_once_the_send_is_seen(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+    sys.runner.set_enabled(False)
+
+    _landed_during_a_long_disconnect(sys)
+    run(sys, 60)
+
+    assert setpoints_sent(sys) == [23, 24]
+
+
+def test_after_a_long_disconnect_the_echo_wait_runs_again_once_connected(tracker):
+    """The wait pauses while the controller is away, not for good: 5 minutes
+    after the fresh status, setting the unechoed 23 by hand is manual."""
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+    run(sys, 600)
+    sys.client.set_connected(True)
+    report_status(sys)  # still 24: the send never landed
+    run(sys, 360, temperature=22.0)  # every room at target: no move due
+    assert setpoints_sent(sys) == [23]
+
+    set_setpoint(sys, 23)  # changed on the console
+    run(sys, 60, temperature=22.0)
 
     assert sys.runner.baseline == 23
     assert sys.runner.setpoint.reason.value == "manual_hold"
