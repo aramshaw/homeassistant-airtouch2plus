@@ -1854,6 +1854,31 @@ def test_the_switch_saves_the_baseline_and_the_set_point(tracker):
     assert switch.extra_restore_state_data.as_dict() == {"baseline": 24, "setpoint": 23, "sent": None}
 
 
+def _echo_records(runner):
+    return dict(runner._setpoint_sent), runner._echo_wait_paused
+
+
+def test_reading_the_sent_set_point_changes_nothing(tracker):
+    """Home Assistant reads it whenever it saves restore data, between ticks."""
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+    sys.clock.now += 600
+    sys.client.set_connected(True)
+    report_status(sys)  # the wait starts again at the next tick, not at a read
+    before = _echo_records(sys.runner)
+
+    assert sys.runner.sent_setpoint == 23
+    assert _echo_records(sys.runner) == before
+
+    run(sys, 60)
+    sys.clock.now += 300  # lapsed, with no tick since
+    before = _echo_records(sys.runner)
+
+    assert sys.runner.sent_setpoint is None
+    assert _echo_records(sys.runner) == before
+
+
 def test_a_send_that_lands_while_home_assistant_is_down_does_not_become_the_baseline(tracker):
     sys = make_short()
     switch = switch_platform.RoomControlSwitch(sys.runner)
