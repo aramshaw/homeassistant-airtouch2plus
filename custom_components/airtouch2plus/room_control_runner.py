@@ -244,8 +244,9 @@ class RoomControlRunner:
 
     @property
     def sent_setpoint(self) -> int | None:
-        """The set-point room control sent last, while it may still land."""
-        unechoed = self._unechoed(self._clock())
+        """The set-point room control sent last, while it may still land.
+        Reading it changes nothing: Home Assistant reads it between ticks."""
+        unechoed, _ = self._echo_records(self._clock())
         return max(unechoed, key=unechoed.get) if unechoed else None
 
     @callback
@@ -476,16 +477,23 @@ class RoomControlRunner:
         connection is down or a fresh status hasn't arrived since: a send
         that landed before the link dropped shows on the first fresh status
         after it, so the wait starts again from then."""
-        if not self.client.connected or not self._has_fresh_status():
-            return self._setpoint_sent
-        if self._echo_wait_paused:
-            self._echo_wait_paused = False
-            self._setpoint_sent = dict.fromkeys(self._setpoint_sent, now)
-        self._setpoint_sent = {
-            value: sent for value, sent in self._setpoint_sent.items()
-            if now - sent < SETPOINT_ECHO_WAIT
-        }
+        records, waiting = self._echo_records(now)
+        if waiting:
+            self._setpoint_sent, self._echo_wait_paused = records, False
         return self._setpoint_sent
+
+    def _echo_records(self, now: float) -> tuple[dict[int, float], bool]:
+        """The records as `_unechoed` leaves them at `now`, and whether the
+        wait runs, without changing anything."""
+        if not self.client.connected or not self._has_fresh_status():
+            return self._setpoint_sent, False
+        records = (
+            dict.fromkeys(self._setpoint_sent, now) if self._echo_wait_paused
+            else self._setpoint_sent
+        )
+        return {
+            value: sent for value, sent in records.items() if now - sent < SETPOINT_ECHO_WAIT
+        }, True
 
     def _drop_desire(self) -> None:
         self._desired = self._desired_reason = None
