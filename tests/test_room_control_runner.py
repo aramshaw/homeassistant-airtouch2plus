@@ -1540,6 +1540,41 @@ def test_after_a_long_disconnect_the_echo_wait_runs_again_once_connected(tracker
     assert sys.runner.setpoint.reason.value == "manual_hold"
 
 
+def _landed_with_a_late_status(sys):
+    """10 minutes without the controller, then 6 connected minutes before
+    the first fresh status, which shows the 23 sent before the link dropped."""
+    run(sys, 600)
+    sys.client.set_connected(True)
+    run(sys, 360)  # connected, no fresh status yet
+    set_setpoint(sys, 23)
+    report_status(sys)
+
+
+def test_a_send_that_landed_is_still_room_controls_own_when_the_status_comes_late(tracker):
+    """The echo wait doesn't run while connected without a fresh status."""
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+
+    _landed_with_a_late_status(sys)
+    run(sys, 60)
+
+    assert sys.runner.baseline == 24
+    assert sys.runner.setpoint.reason.value != "manual_hold"
+
+
+def test_switched_off_the_baseline_goes_back_when_the_status_comes_late(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+    sys.runner.set_enabled(False)
+
+    _landed_with_a_late_status(sys)
+    run(sys, 60)
+
+    assert setpoints_sent(sys) == [23, 24]
+
+
 def test_a_set_point_changed_by_hand_becomes_the_baseline_and_holds_the_supervisor(tracker):
     sys = make_short(manual_hold=1800.0)
     run(sys, 120)
