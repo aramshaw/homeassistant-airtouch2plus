@@ -1528,6 +1528,32 @@ def test_switched_off_with_a_send_in_flight_the_baseline_goes_back_once_it_lands
     assert sys.runner.baseline == 24
 
 
+def test_switched_off_in_a_pause_with_a_send_in_flight_the_baseline_goes_back_once_it_lands(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.aircons_by_id[0].status.power = AcPower.OFF
+    run(sys, 60)  # paused: room control no longer wants 23
+
+    sys.runner.set_enabled(False)
+    set_setpoint(sys, 23)  # the send lands after switching off
+    run(sys, 60)
+
+    assert setpoints_sent(sys) == [23, 24]
+
+
+def test_switched_off_and_on_again_a_send_in_flight_is_still_room_controls_own(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.runner.set_enabled(False)
+    sys.runner.set_enabled(True)
+
+    set_setpoint(sys, 23)  # it lands
+    run(sys, 60)
+
+    assert sys.runner.baseline == 24
+    assert sys.runner.setpoint.reason.value != "manual_hold"
+
+
 def test_a_failed_restore_is_tried_again(tracker):
     sys = make_short()
     run(sys, SHORT)
