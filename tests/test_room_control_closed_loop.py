@@ -231,15 +231,16 @@ def test_with_only_controlled_zones_open_the_set_point_returns_to_baseline():
     assert_move_back_only_when_satisfied(house)
     assert_no_hunting(house)
 
-    # The evening: from the first minute the floor holds a zone up, the same zone holds it.
-    held = [
-        {z for z, damper in r.dampers.items() if damper > NEAR_MINIMUM}
-        for r in house.history[evening:]
-        if all(damper <= floor_hold(house) for damper in r.dampers.values())
-    ]
-    held = [zones for zones in held if zones]
+    # The evening: whenever every zone is at the lowest setting but one, the
+    # floor holds up that one, and it is always the same zone.
+    lowest = NEAR_MINIMUM - CONFIG.step
+    held = []
+    for record in house.history[evening:]:
+        raised = [z for z, damper in record.dampers.items() if damper > lowest]
+        if len(raised) == 1:
+            held.append(raised[0])
     assert held, "the floor never held a zone up"
-    assert all(zones == held[0] for zones in held), "the floor moved to another zone"
+    assert len(set(held)) == 1, f"the floor moved between zones {sorted(set(held))}"
     for zone_id in house.rooms:
         late = sum(zone_id in r.dampers_sent for r in house.history[-4 * HOUR:])
         assert late <= 2, f"zone {zone_id}: {late} damper commands in the last four hours"
