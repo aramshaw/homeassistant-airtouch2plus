@@ -67,13 +67,13 @@ Change a target from the `<zone> target temperature` number, a dashboard, an aut
 
 ### How the set-point moves
 
-- The starting point is the aircon's set-point when you turn the switch on. It is kept across a restart, unless the set-point was changed while Home Assistant was down.
+- The starting point is the aircon's set-point when you turn the switch on. It is kept across a restart, unless the set-point was changed while Home Assistant was down (a set-point room control sent that lands meanwhile doesn't count).
 - A room is short when its damper is fully open and it is still more than 0.5 °C too warm (cooling) or too cool (heating). Once a room has been short for 10 minutes, room control moves the set-point 1 °C: down when cooling, up when heating. The next move waits another 10 minutes.
-- It never moves more than 3 °C from the starting point.
+- It never moves further from the starting point than the "furthest the set-point may move" setting (3 °C by default).
 - Once every room has been at its target, with its damper near the lowest setting, for 20 minutes, it moves back towards the starting point.
-- The aircon occasionally ignores a command. If its status doesn't show the new set-point, room control sends it again a minute later, up to 3 times in all, then logs one warning and waits until it wants a different set-point.
-- If you change the set-point yourself while the switch is on, that becomes the new starting point, and room control leaves the set-point alone for the "manual change wins for" time (an hour by default).
-- Turning the switch off sends the starting point back to the aircon once, if room control had moved it. If the controller is disconnected at the time, it is sent once the connection is back and a fresh status has arrived, unless you change the set-point first.
+- The aircon occasionally ignores a command. If its status doesn't show the new set-point, room control sends it again a minute later, up to 3 times in all, then logs one warning and stops sending it. Its next move, when the wait is up, is one step from the set-point the aircon shows.
+- If you change the set-point yourself while the switch is on, that becomes the new starting point, and room control leaves the set-point alone for the "manual change wins for" time (an hour by default). A change to the set-point room control sent within the last 5 minutes counts as its own: the controller's status can't tell the two apart.
+- Turning the switch off sends the starting point back to the aircon once, if room control had moved it. If a set-point room control sent lands after you switch off, the starting point is sent back after it. If the controller is disconnected at the time, it is sent once the connection is back and a fresh status has arrived, unless you change the set-point first.
 - With the switch off, these moves show as suggestions in the `Suggested set-point` sensor and nothing is sent.
 
 ### Limits

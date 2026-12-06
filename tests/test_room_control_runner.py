@@ -1762,7 +1762,7 @@ def test_a_send_that_lands_while_home_assistant_is_down_does_not_become_the_base
     assert after.runner.baseline == 24
 
 
-@pytest.mark.parametrize("sent", [None, "23", 99, True])
+@pytest.mark.parametrize("sent", [None, "23", 23.0, 99, True])
 def test_a_missing_or_bad_saved_send_falls_back_to_the_saved_set_point(tracker, sent):
     sys = make_system(set_point=23.0)
     _restored_with(switch_platform.RoomControlSwitch(sys.runner), "on",

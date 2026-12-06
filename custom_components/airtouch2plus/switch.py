@@ -30,9 +30,10 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
     set-point (#25). Restoring to on sends nothing until a fresh status has
     arrived.
 
-    The baseline and the aircon's set-point are saved with the switch's
-    state, so after a restart the baseline is the user's set-point, not one
-    room control had moved to."""
+    The baseline, the aircon's set-point and any set-point room control sent
+    and hadn't seen echoed are saved with the switch's state, so after a
+    restart the baseline is the user's set-point, not one room control had
+    moved to."""
 
     _attr_should_poll = False
     _attr_has_entity_name = True
@@ -61,8 +62,11 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
 
     @property
     def extra_restore_state_data(self) -> ExtraStoredData:
-        return RestoredExtraData(
-            {"baseline": self._runner.baseline, "setpoint": self._runner.last_setpoint})
+        return RestoredExtraData({
+            "baseline": self._runner.baseline,
+            "setpoint": self._runner.last_setpoint,
+            "sent": self._runner.sent_setpoint,
+        })
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -72,5 +76,5 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
             extra = await self.async_get_last_extra_data()
             if extra is not None:
                 saved = extra.as_dict()
-                self._runner.restore(saved.get("baseline"), saved.get("setpoint"))
+                self._runner.restore(saved.get("baseline"), saved.get("setpoint"), saved.get("sent"))
         self._runner.set_enabled(enabled)
