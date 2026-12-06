@@ -42,10 +42,15 @@ def hot_rooms():
     ]
 
 
-def three_hot_rooms():
-    """As the hot afternoon, with only three zones and nothing else open: at
-    the lowest setting they add up to 90, under the airflow floor (#75)."""
-    return hot_rooms()[:3]
+def three_alike_rooms():
+    """Three zones and nothing else open: at the lowest setting they add up
+    to 90, under the airflow floor (#75). The rooms are alike, so their
+    demands are near-ties that change from one minute to the next."""
+    return [
+        Room(1, "Room A", 23.5, 27.0),
+        Room(2, "Room B", 23.5, 27.0),
+        Room(3, "Room C", 23.5, 27.0),
+    ]
 
 
 def one_hot_room():
@@ -217,7 +222,7 @@ def test_with_only_controlled_zones_open_the_set_point_returns_to_baseline():
     airflow floor holds up. The set-point still returns to the baseline, and
     the floor keeps holding up the same zone instead of swapping zones."""
     evening = 4 * HOUR
-    house = run_house(three_hot_rooms(), 10 * HOUR, outside=lambda minute: 36.0 if minute < evening else 20.0)
+    house = run_house(three_alike_rooms(), 10 * HOUR, outside=lambda minute: 36.0 if minute < evening else 20.0)
 
     assert min(r.setpoint for r in house.history) < BASELINE
     assert house.history[-1].setpoint == BASELINE

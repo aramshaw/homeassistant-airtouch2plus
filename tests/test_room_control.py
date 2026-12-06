@@ -933,15 +933,23 @@ def test_a_damper_the_floor_holds_up_counts_as_near_minimum(dampers):
     assert out[-1][1].reason is Reason.SATISFIED
 
 
-def test_a_zone_that_is_on_but_paused_counts_towards_the_floor_hold():
+@pytest.mark.parametrize(
+    "stale_damper, expected",
+    [
+        (LOW, [(SATISFIED_TIME, 23)]),  # 30 + 30 + 40 = 100: the floor needs zone 3 at 40
+        (100, []),  # 100 + 30 + 40: the floor needs nothing, so zone 3 at 40 blocks
+    ],
+)
+def test_a_zone_that_is_on_but_paused_counts_towards_the_floor_hold(stale_damper, expected):
     # Zone 1's sensor is stale: it isn't a room here, but its damper is on and
-    # counts towards the floor, so the floor still needs zone 3 at 40.
+    # counts towards the floor, as it does when the floor raises a zone.
     def zones(n):
-        stale = zone(1, damper=LOW, temperature=22.0, target=22.0, reported_at=n - CONFIG.stale_after - 1, now=n)
+        stale = zone(1, damper=stale_damper, temperature=22.0, target=22.0,
+                     reported_at=n - CONFIG.stale_after - 1, now=n)
         return [stale, cold(2, LOW, n), cold(3, LOW + 2 * CONFIG.step, n)]
 
-    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24, other_dampers=())
-    assert moves(out) == [(SATISFIED_TIME, 23)]
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24, other_dampers=())
+    assert moves(out)[:1] == expected
 
 
 @pytest.mark.parametrize(
