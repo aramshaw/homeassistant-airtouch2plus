@@ -909,7 +909,8 @@ def test_short_spell_then_recovery_returns_to_baseline():
 #    (locks in the move-back rule around F1; passes before the fix)
 # F3 "demands that change slightly tick to tick: the floor keeps raising the same zone" -> unit (tick, an hour)
 # F4 "a zone the floor no longer holds up loses its place: the next raise goes by demand" -> unit (tick)
-# F5 "a damper counts only as far as the floor needs it, given the other zones' real dampers" -> unit (supervise)
+# F5 "a damper counts only as far as the floor needs it, given the other zones' real dampers" -> unit (supervise;
+#    also zones that are off don't count, and the need sits exactly on the step the floor raises to)
 # F6 "a pause keeps the floor's zone" -> unit (tick)
 # The simulated house with only controlled zones open: test_room_control_closed_loop.py.
 
@@ -958,6 +959,7 @@ def test_a_zone_that_is_on_but_paused_counts_towards_the_floor_hold(stale_damper
     "dampers, other_dampers",
     [
         ((LOW, LOW, 60), ()),  # the floor needs zone 3 at 40, not 60
+        ((LOW, LOW, LOW + 3 * CONFIG.step), ()),  # 45: one step past what the floor needs
         ((LOW, LOW, LOW + 2 * CONFIG.step), (50,)),  # another zone is open: the floor needs nothing
     ],
 )
@@ -996,6 +998,27 @@ def test_the_floor_hold_counts_a_damper_below_the_lowest_setting():
         return [cold(1, 20, n), cold(2, LOW, n), cold(3, 50, n)]
 
     out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24, other_dampers=())
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+
+
+def test_a_controlled_zone_that_is_off_does_not_count_towards_the_floor_need():
+    # 30 + 30 + 40 = 100: the floor holds zone 3 at 40. Zone 4 is off, so its
+    # reported damper of 100 gives no air and doesn't count.
+    def zones(n):
+        return [cold(1, LOW, n), cold(2, LOW, n), cold(3, LOW + 2 * CONFIG.step, n),
+                zone(4, on=False, damper=100, temperature=22.0, target=22.0, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24, other_dampers=())
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+
+
+def test_the_floor_need_rounds_up_to_the_step():
+    # 100 - 30 - 33 = 37, rounded up to 40: the floor's own raise from 30
+    # lands on 40, so zone 2 at 40 is what the floor needs.
+    def zones(n):
+        return [cold(1, LOW, n), cold(2, LOW + 2 * CONFIG.step, n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24, other_dampers=(33,))
     assert moves(out) == [(SATISFIED_TIME, 23)]
 
 
