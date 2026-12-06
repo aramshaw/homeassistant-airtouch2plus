@@ -69,6 +69,8 @@ SETPOINT_TRIES = 3
 # A set-point sent counts as room control's own when the aircon reports it
 # within this long of its last send: longer than the 4 minutes within which
 # the client asks for a status. After that, a change to it is a manual one.
+# The wait runs only while connected with a fresh status: after a reconnect
+# it starts again from the first fresh status.
 SETPOINT_ECHO_WAIT = 300.0  # seconds
 
 # Reasons that mean the zone isn't being controlled at the moment.
@@ -157,6 +159,7 @@ class RoomControlRunner:
         # Each set-point sent and not failed, with when it was last sent,
         # until it is echoed or `SETPOINT_ECHO_WAIT` passes.
         self._setpoint_sent: dict[int, float] = {}
+        self._echo_wait_paused = False  # the connection dropped since the wait last ran
         self._setpoint_hold_until: float | None = None  # manual hold of the set-point
         self._restore_to: int | None = None  # the baseline to send back after switching off
         # (baseline, set-points that keep it) saved before a restart
@@ -255,11 +258,13 @@ class RoomControlRunner:
 
     @callback
     def _on_connection(self) -> None:
-        """Connected or disconnected: the statuses held now are old."""
+        """Connected or disconnected: the statuses held now are old, and the
+        echo wait pauses until a fresh one arrives (see `_unechoed`)."""
         self._ac_status_before = self.client.aircons_by_id[self.ac_id].status
         self._group_statuses_before = {
             zone_id: group.status for zone_id, group in self.client.groups_by_id.items()
         }
+        self._echo_wait_paused = True
 
     def _has_fresh_status(self) -> bool:
         """An aircon status and the zones' statuses have arrived since
@@ -467,7 +472,15 @@ class RoomControlRunner:
     def _unechoed(self, now: float) -> dict[int, float]:
         """The set-points sent that may still land: a record goes
         `SETPOINT_ECHO_WAIT` after its last send, so after a pause a change
-        to that value is a manual one."""
+        to that value is a manual one. The wait doesn't run while the
+        connection is down or a fresh status hasn't arrived since: a send
+        that landed before the link dropped shows on the first fresh status
+        after it, so the wait starts again from then."""
+        if not self.client.connected or not self._has_fresh_status():
+            return self._setpoint_sent
+        if self._echo_wait_paused:
+            self._echo_wait_paused = False
+            self._setpoint_sent = dict.fromkeys(self._setpoint_sent, now)
         self._setpoint_sent = {
             value: sent for value, sent in self._setpoint_sent.items()
             if now - sent < SETPOINT_ECHO_WAIT
