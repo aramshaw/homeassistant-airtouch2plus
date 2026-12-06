@@ -533,7 +533,8 @@ def test_short_needs_damper_fully_open():
 
 def test_short_threshold_is_exclusive():
     def zones(n):
-        return [zone(damper=100, temperature=23.0, target=22.0, now=n)]  # exactly 1.0 over
+        # exactly the threshold over
+        return [zone(damper=100, temperature=22.0 + CONFIG.short_threshold, target=22.0, now=n)]
 
     out, _, _ = supervise_for(zones, seconds=SHORT_TIME * 3, setpoint=24, baseline=24)
     assert moves(out) == []
@@ -567,12 +568,14 @@ def test_short_for_less_than_short_time_gives_no_change():
 
 
 def test_short_timer_restarts_when_room_recovers():
+    recover_at = SHORT_TIME - 240
+
     def zones(n):
-        # Short for 15 minutes, fine for one tick, short again.
-        recovered = 15 * 60 + 60 <= n < 15 * 60 + 120
+        # Short for most of the short time, fine for one tick, short again.
+        recovered = recover_at <= n < recover_at + 60
         return [happy_cool(n) if recovered else short_cool(n)]
 
-    out, _, _ = supervise_for(zones, seconds=15 * 60 + 120 + SHORT_TIME - 120, setpoint=24, baseline=24)
+    out, _, _ = supervise_for(zones, seconds=recover_at + 60 + SHORT_TIME - 120, setpoint=24, baseline=24)
     assert moves(out) == []
 
 

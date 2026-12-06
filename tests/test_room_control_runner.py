@@ -26,6 +26,24 @@ Maintainer: status reads "active" while the switch is on and nothing is paused -
 Review: never send a damper below 5%, even with a zone minimum of 0 -> unit
 Review: no resend of a damper still in flight; a failed send is still retried -> unit
 Review: the suggestion is the damper that would be sent, switch on or off -> unit
+
+Issue #25: room control moves the aircon set-point when switched on.
+AC1 "a recommendation different from the set-point sends one command in whole degrees" -> unit
+AC2 "no echo: re-sent on a later tick, at most once per tick; after the limit one WARNING,
+    and nothing until the desire changes" -> unit (fake clock, fake send records)
+AC3 "a set-point change the runner didn't make becomes the baseline and holds the supervisor" -> unit
+AC4 "switching off sends the baseline once, then nothing" -> unit
+AC5 "nothing is sent while paused or during start-up" -> unit (each pause)
+AC6 "MANUAL: on the real system" -> MANUAL
+Maintainer: the sent set-point stays the desired value until echoed or the desire changes -> unit
+PM: no set-point command while every short room's damper is below 100% -> unit
+PM: no move back while any damper is above the near-minimum setting -> unit
+Coordinator: a late echo, or one after a resend, is not a manual change -> unit
+Coordinator: switching off while disconnected restores the baseline after a fresh status -> unit
+Coordinator: after a restart the baseline is the saved one, not room control's own move -> unit
+Verify: a resend starts the 5-minute echo wait again -> unit
+Verify: the echo wait doesn't run while disconnected or waiting for a fresh status -> unit
+Coordinator: a restore still waiting when Home Assistant stops goes after the restart -> unit
 """
 import asyncio
 import logging
@@ -34,6 +52,7 @@ from types import SimpleNamespace
 
 import pytest
 from airtouch2.protocol.at2plus.enums import AcMode, AcPower, GroupPower
+from homeassistant.helpers import restore_state as ha_restore_state
 
 import custom_components.airtouch2plus as integration
 from custom_components.airtouch2plus import room_control_runner as runner_module
@@ -561,7 +580,7 @@ def test_applying_a_suggested_set_point_restarts_the_wait(tracker):
     sys = make_system(set_point=24.0)
     _apply_suggestion_later(sys)
 
-    sys.clock.now += 1200 - 4 * 60  # short time since the suggestion, not since it was applied
+    sys.clock.now += Config().short_time - 4 * 60  # short time since the suggestion, not since it was applied
     sys.states.set(ROOM_A, 25.0)
     sys.runner.tick()
 
@@ -1286,3 +1305,701 @@ def test_the_runner_only_sets_dampers_and_leaves_an_off_zone_alone(tracker):
     assert sent > 0
     assert len(sys.client.commands) == sent
     assert {name for name, _ in sys.client.commands} == {"set_damp"}
+
+
+# Issue #25: the set-point
+
+
+SHORT = Config().short_time
+SATISFIED = Config().satisfied_time
+
+
+def setpoints_sent(sys):
+    return [args[0] for name, args in sys.client.aircons_by_id[0].calls if name == "set_setpoint"]
+
+
+def set_setpoint(sys, value):
+    """An aircon status with a new set-point: the runner's echo, or a change
+    on the console or the app."""
+    ac = sys.client.aircons_by_id[0]
+    ac.status = SimpleNamespace(**{**vars(ac.status), "set_point": float(value)})
+
+
+def make_short(damper=100, temperature=25.0, **kwargs):
+    """Switched on with a fresh status. Room A, at `damper`, is 3 °C too warm
+    from the start, so the first set-point move is due after the short time."""
+    sys = make_system(**kwargs)
+    sys.client.groups_by_id[1].status.damp = damper
+    sys.states.set(ROOM_A, temperature)
+    sys.runner.start()
+    sys.runner.set_enabled(True)
+    report_status(sys)
+    return sys
+
+
+def run(sys, seconds, every=60, temperature=25.0):
+    for _ in range(int(seconds // every)):
+        sys.clock.now += every
+        sys.states.set(ROOM_A, temperature)
+        sys.runner.tick()
+
+
+def setpoint_warnings(caplog):
+    return [r for r in caplog.records
+            if r.name == runner_module.__name__ and r.levelno >= logging.WARNING]
+
+
+def test_switched_on_a_set_point_move_is_sent_once_in_whole_degrees(tracker):
+    sys = make_short()
+
+    run(sys, SHORT - 60)
+    assert setpoints_sent(sys) == []
+    run(sys, 60)
+
+    assert sys.client.commands == [("set_setpoint", (23,))]
+    assert type(setpoints_sent(sys)[0]) is int
+    advice = sys.runner.setpoint
+    assert (advice.current, advice.suggested, advice.change, advice.reason.value) == (
+        24, 23, True, "room_short")
+
+
+def test_an_echoed_set_point_is_not_sent_again(tracker):
+    sys = make_short()
+    run(sys, SHORT)
+
+    set_setpoint(sys, 23)
+    run(sys, SHORT - 60)
+
+    assert setpoints_sent(sys) == [23]
+    assert sys.runner.baseline == 24
+    assert (sys.runner.setpoint.current, sys.runner.setpoint.change) == (23, False)
+
+
+def test_the_sent_set_point_stays_the_desire_while_the_echo_is_pending(tracker):
+    """A move restarts the supervisor's timers, so the next tick, worked from
+    the set-point the aircon still reports, would hold at the old one. The
+    runner keeps driving the set-point it sent instead."""
+    sys = make_short()
+    run(sys, SHORT)
+
+    seen = []
+    for _ in range(3):
+        run(sys, 10, every=10)  # sensor ticks before the next timer tick
+        seen.append((sys.runner.setpoint.suggested, sys.runner.setpoint.change))
+
+    assert seen == [(23, True)] * 3
+    assert sys.runner.setpoint.reason.value == "room_short"
+    run(sys, 30, every=10)  # a minute after the send, still no echo
+    assert setpoints_sent(sys) == [23, 23]
+
+
+def test_an_unechoed_set_point_is_resent_once_per_tick_then_given_up(tracker, caplog):
+    sys = make_short()
+    run(sys, SHORT)  # sent
+
+    with caplog.at_level(logging.WARNING):
+        run(sys, SHORT - 60, every=10)  # never echoed; a tick every 10 s
+
+    assert setpoints_sent(sys) == [23, 23, 23]
+    assert len(setpoint_warnings(caplog)) == 1
+
+
+def test_after_giving_up_the_next_move_is_one_step_from_the_reported_set_point(tracker, caplog):
+    """The aircon never took 23 and still reports 24: the next move is 23
+    again, one step from 24, not 22."""
+    sys = make_short()
+    run(sys, SHORT)
+    run(sys, SHORT - 60)  # 23 sent three times, then given up
+    caplog.clear()
+
+    with caplog.at_level(logging.WARNING):
+        run(sys, 60)  # a short time after the move: the next step
+
+    assert setpoints_sent(sys) == [23, 23, 23, 23]
+    assert (sys.runner.setpoint.current, sys.runner.setpoint.suggested) == (24, 23)
+    assert setpoint_warnings(caplog) == []
+
+
+def test_a_move_due_while_the_echo_is_pending_steps_from_the_set_point_sent(tracker):
+    """With a short time shorter than the tries take, the next move falls due
+    while 23 is still unechoed: it steps on from 23, the set-point sent."""
+    sys = make_short(config=Config(short_time=120.0))
+
+    run(sys, 240)  # 23 at 120 s, sent again at 180 s, the next move at 240 s
+
+    assert setpoints_sent(sys) == [23, 23, 22]
+
+
+def test_a_late_echo_after_a_resend_is_not_a_manual_change(tracker):
+    sys = make_short()
+    run(sys, SHORT + 60)  # sent, and sent again
+
+    set_setpoint(sys, 23)
+    run(sys, 30, every=30)
+
+    assert setpoints_sent(sys) == [23, 23]
+    assert sys.runner.baseline == 24
+    assert sys.runner.setpoint.reason.value != "manual_hold"
+
+
+def test_a_late_echo_after_giving_up_is_not_a_manual_change(tracker):
+    sys = make_short()
+    run(sys, SHORT + 180)  # 23 sent three times, then given up
+    assert setpoints_sent(sys) == [23, 23, 23]
+
+    set_setpoint(sys, 23)  # the aircon took it after all
+    run(sys, 60)
+
+    assert sys.runner.baseline == 24
+    advice = sys.runner.setpoint
+    assert advice.reason.value != "manual_hold"
+    assert (advice.current, advice.change) == (23, False)
+
+
+def test_after_a_pause_a_change_by_hand_to_the_unechoed_value_is_manual(tracker):
+    """23 was sent and never echoed, then the aircon was off for 10 minutes.
+    Setting 23 by hand afterwards is the user's change, not a late echo."""
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent
+    sys.client.aircons_by_id[0].status.power = AcPower.OFF
+    run(sys, 600)
+    assert setpoints_sent(sys) == [23]
+
+    sys.client.aircons_by_id[0].status.power = AcPower.ON
+    set_setpoint(sys, 23)  # changed on the console as it comes back on
+    run(sys, 60)
+
+    assert sys.runner.baseline == 23
+    assert sys.runner.setpoint.reason.value == "manual_hold"
+
+
+def test_a_resend_starts_the_echo_wait_again(tracker):
+    """23 is sent three times, a minute apart, then given up. The echo seen
+    over 5 minutes after the first send, but within 5 minutes of the last,
+    is still room control's own."""
+    sys = make_short()
+    run(sys, SHORT + 120)  # 23 sent, then again 60 and 120 s later
+    assert setpoints_sent(sys) == [23, 23, 23]
+    run(sys, 240)  # given up; 360 s after the first send
+
+    set_setpoint(sys, 23)
+    run(sys, 30, every=30)  # 390 s after the first send, 270 s after the last
+
+    assert sys.runner.baseline == 24
+    assert sys.runner.setpoint.reason.value != "manual_hold"
+
+
+def _landed_during_a_long_disconnect(sys):
+    """10 minutes without the controller, then the first fresh status shows
+    the 23 sent just before the link dropped."""
+    run(sys, 600)
+    sys.client.set_connected(True)
+    set_setpoint(sys, 23)
+    report_status(sys)
+
+
+def test_a_send_that_landed_before_a_long_disconnect_is_still_room_controls_own(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+
+    _landed_during_a_long_disconnect(sys)
+    run(sys, 60)
+
+    assert sys.runner.baseline == 24
+    assert sys.runner.setpoint.reason.value != "manual_hold"
+
+
+def test_switched_off_in_a_long_disconnect_the_baseline_goes_back_once_the_send_is_seen(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+    sys.runner.set_enabled(False)
+
+    _landed_during_a_long_disconnect(sys)
+    run(sys, 60)
+
+    assert setpoints_sent(sys) == [23, 24]
+
+
+def test_after_a_long_disconnect_the_echo_wait_runs_again_once_connected(tracker):
+    """The wait pauses while the controller is away, not for good: 5 minutes
+    after the fresh status, setting the unechoed 23 by hand is manual."""
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+    run(sys, 600)
+    sys.client.set_connected(True)
+    report_status(sys)  # still 24: the send never landed
+    run(sys, 360, temperature=22.0)  # every room at target: no move due
+    assert setpoints_sent(sys) == [23]
+
+    set_setpoint(sys, 23)  # changed on the console
+    run(sys, 60, temperature=22.0)
+
+    assert sys.runner.baseline == 23
+    assert sys.runner.setpoint.reason.value == "manual_hold"
+
+
+def _landed_with_a_late_status(sys):
+    """10 minutes without the controller, then 6 connected minutes before
+    the first fresh status, which shows the 23 sent before the link dropped."""
+    run(sys, 600)
+    sys.client.set_connected(True)
+    run(sys, 360)  # connected, no fresh status yet
+    set_setpoint(sys, 23)
+    report_status(sys)
+
+
+def test_a_send_that_landed_is_still_room_controls_own_when_the_status_comes_late(tracker):
+    """The echo wait doesn't run while connected without a fresh status."""
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+
+    _landed_with_a_late_status(sys)
+    run(sys, 60)
+
+    assert sys.runner.baseline == 24
+    assert sys.runner.setpoint.reason.value != "manual_hold"
+
+
+def test_switched_off_the_baseline_goes_back_when_the_status_comes_late(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+    sys.runner.set_enabled(False)
+
+    _landed_with_a_late_status(sys)
+    run(sys, 60)
+
+    assert setpoints_sent(sys) == [23, 24]
+
+
+def test_a_set_point_changed_by_hand_becomes_the_baseline_and_holds_the_supervisor(tracker):
+    sys = make_short(manual_hold=1800.0)
+    run(sys, 120)
+
+    set_setpoint(sys, 26)  # changed on the console
+    run(sys, 60)
+    assert sys.runner.baseline == 26
+    advice = sensor_platform.RoomControlSuggestedSetpoint(sys.runner)
+    assert (advice.native_value, advice.extra_state_attributes["reason"]) == (26, "manual_hold")
+
+    run(sys, 1800 + SHORT - 60)  # the hold, then nearly a short time
+    assert setpoints_sent(sys) == []
+    run(sys, 60)
+    assert setpoints_sent(sys) == [25]
+
+
+def test_a_set_point_changed_by_hand_while_a_send_is_pending_wins(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent, not echoed
+
+    set_setpoint(sys, 25)
+    run(sys, 300)
+
+    assert setpoints_sent(sys) == [23]
+    assert sys.runner.baseline == 25
+    assert sys.runner.setpoint.reason.value == "manual_hold"
+
+
+def test_turning_the_switch_off_restores_the_baseline_once_then_nothing(tracker):
+    sys = make_short()
+    run(sys, SHORT)
+    set_setpoint(sys, 23)
+    run(sys, 60)
+
+    sys.runner.set_enabled(False)
+    set_setpoint(sys, 24)  # its echo
+    run(sys, 4 * SHORT)
+
+    assert setpoints_sent(sys) == [23, 24]
+    assert {name for name, _ in sys.client.aircons_by_id[0].calls} == {"set_setpoint"}
+
+
+def test_switched_off_with_a_send_in_flight_the_baseline_goes_back_once_it_lands(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+
+    sys.runner.set_enabled(False)
+    run(sys, 60)
+    set_setpoint(sys, 23)  # the send lands after switching off
+    run(sys, 60)
+    assert setpoints_sent(sys) == [23, 24]
+
+    set_setpoint(sys, 24)  # the restore's echo
+    run(sys, 4 * SHORT)
+    assert setpoints_sent(sys) == [23, 24]
+    assert sys.runner.baseline == 24
+
+
+def test_switched_off_in_a_pause_with_a_send_in_flight_the_baseline_goes_back_once_it_lands(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.aircons_by_id[0].status.power = AcPower.OFF
+    run(sys, 60)  # paused: room control no longer wants 23
+
+    sys.runner.set_enabled(False)
+    set_setpoint(sys, 23)  # the send lands after switching off
+    run(sys, 60)
+
+    assert setpoints_sent(sys) == [23, 24]
+
+
+def test_switched_off_and_on_again_a_send_in_flight_is_still_room_controls_own(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.runner.set_enabled(False)
+    sys.runner.set_enabled(True)
+
+    set_setpoint(sys, 23)  # it lands
+    run(sys, 60)
+
+    assert sys.runner.baseline == 24
+    assert sys.runner.setpoint.reason.value != "manual_hold"
+
+
+def test_a_failed_restore_is_tried_again(tracker):
+    sys = make_short()
+    run(sys, SHORT)
+    set_setpoint(sys, 23)
+    run(sys, 60)
+
+    sys.client.fail_sends = True
+    sys.runner.set_enabled(False)  # the restore to 24 fails
+    assert setpoints_sent(sys) == [23, 24]
+    sys.client.fail_sends = False
+    run(sys, 60)
+    assert setpoints_sent(sys) == [23, 24, 24]
+
+    set_setpoint(sys, 24)
+    run(sys, 300)
+    assert setpoints_sent(sys) == [23, 24, 24]
+
+
+def test_switched_back_on_before_the_restore_went_the_old_baseline_stays(tracker):
+    """Room control's own move to 23 must not become the baseline."""
+    sys = make_short()
+    run(sys, SHORT)
+    set_setpoint(sys, 23)
+    run(sys, 60)
+    sys.client.set_connected(False)
+    sys.runner.set_enabled(False)  # the restore waits for the connection
+    run(sys, 60)
+
+    sys.runner.set_enabled(True)
+    sys.client.set_connected(True)
+    report_status(sys)
+    run(sys, 60)
+
+    assert sys.runner.baseline == 24
+    assert setpoints_sent(sys) == [23]
+
+
+def test_turning_the_switch_off_without_a_move_sends_nothing(tracker):
+    sys = make_short()
+    run(sys, 120)
+
+    sys.runner.set_enabled(False)
+    run(sys, 120)
+
+    assert sys.client.commands == []
+
+
+def test_switched_off_while_disconnected_the_baseline_goes_back_after_a_fresh_status(tracker):
+    sys = make_short()
+    run(sys, SHORT)
+    set_setpoint(sys, 23)
+    run(sys, 60)
+
+    sys.client.set_connected(False)
+    sys.runner.set_enabled(False)
+    run(sys, 120)
+    assert setpoints_sent(sys) == [23]
+    sys.client.set_connected(True)
+    run(sys, 120)
+    assert setpoints_sent(sys) == [23]  # no fresh status yet
+
+    report_status(sys)
+    run(sys, 300)
+    assert setpoints_sent(sys) == [23, 24]
+
+
+def test_a_set_point_changed_by_hand_before_the_restore_drops_it(tracker):
+    sys = make_short()
+    run(sys, SHORT)
+    set_setpoint(sys, 23)
+    run(sys, 60)
+    sys.client.set_connected(False)
+    sys.runner.set_enabled(False)
+    run(sys, 60)
+
+    sys.client.set_connected(True)
+    set_setpoint(sys, 25)  # changed on the console meanwhile
+    report_status(sys, aircon=False)
+    run(sys, 300)
+
+    assert setpoints_sent(sys) == [23]
+
+
+@pytest.mark.parametrize("pause", ["disconnected", "aircon_off", "dry", "stale", "reconnect"])
+def test_no_set_point_is_sent_while_paused_or_waiting_for_status(tracker, pause):
+    sys = make_short()
+    temperature = 25.0
+    if pause == "disconnected":
+        sys.client.set_connected(False)
+    elif pause == "aircon_off":
+        sys.client.aircons_by_id[0].status.power = AcPower.OFF
+    elif pause == "dry":
+        sys.client.aircons_by_id[0].status.mode = AcMode.DRY
+    elif pause == "stale":
+        temperature = "unavailable"
+    else:
+        sys.client.set_connected(False)
+        sys.client.set_connected(True)  # no fresh status after it
+
+    run(sys, 3 * SHORT, temperature=temperature)
+
+    assert setpoints_sent(sys) == []
+
+
+def test_a_restored_switch_sends_no_set_point_before_a_status_arrives(tracker):
+    sys = make_system()
+    sys.client.groups_by_id[1].status.damp = 100
+    sys.states.set(ROOM_A, 25.0)
+    sys.runner.start()
+    _restored(switch_platform.RoomControlSwitch(sys.runner), SimpleNamespace(state="on"))
+
+    run(sys, 3 * SHORT)
+    assert setpoints_sent(sys) == []
+
+    report_status(sys)
+    run(sys, 60)
+    assert setpoints_sent(sys) == [23]
+
+
+# The maintainer's process flow: dampers first, then the set-point
+
+
+@pytest.mark.parametrize("damper, sent", [(95, []), (100, [23])])
+def test_no_set_point_move_while_the_short_rooms_damper_is_below_100(tracker, damper, sent):
+    sys = make_short(damper=damper)
+
+    run(sys, 3 * SHORT)
+
+    assert setpoints_sent(sys)[:1] == sent
+
+
+def restored_below_baseline(damper):
+    """After a restart, the aircon at 23 °C, room control's own move from a
+    baseline of 24. Room A sits at its target with its damper at `damper`."""
+    sys = make_system(set_point=23.0)
+    sys.client.groups_by_id[1].status.damp = damper
+    sys.states.set(ROOM_A, 22.0)
+    sys.runner.start()
+    _restored_with(switch_platform.RoomControlSwitch(sys.runner), "on", {"baseline": 24, "setpoint": 23})
+    report_status(sys)
+    return sys
+
+
+@pytest.mark.parametrize("damper, sent", [(35, [24]), (40, [])])
+def test_no_move_back_while_a_damper_is_above_the_near_minimum(tracker, damper, sent):
+    """Near the minimum is the lowest damper setting (30) plus one step (5)."""
+    sys = restored_below_baseline(damper)
+
+    run(sys, 2 * SATISFIED, temperature=22.0)
+
+    assert setpoints_sent(sys)[:1] == sent  # never echoed: the first send is enough
+
+
+# Restart
+
+
+def _restored_with(switch, state, extra):
+    async def last_extra():
+        return None if extra is None else ha_restore_state.RestoredExtraData(extra)
+
+    switch.async_get_last_extra_data = last_extra
+    _restored(switch, SimpleNamespace(state=state))
+
+
+def test_after_a_restart_the_saved_baseline_stays_the_baseline(tracker):
+    sys = restored_below_baseline(50)
+
+    assert sys.runner.baseline == 24
+
+
+def test_a_set_point_changed_while_home_assistant_was_down_becomes_the_baseline(tracker):
+    sys = make_system(set_point=25.0)
+    _restored_with(switch_platform.RoomControlSwitch(sys.runner), "on", {"baseline": 24, "setpoint": 23})
+
+    assert sys.runner.baseline == 25
+
+
+def test_after_a_restart_switching_off_restores_the_saved_baseline(tracker):
+    sys = restored_below_baseline(50)
+
+    sys.runner.set_enabled(False)
+
+    assert setpoints_sent(sys) == [24]
+
+
+def test_the_switch_saves_the_baseline_and_the_set_point(tracker):
+    sys = make_short()
+    switch = switch_platform.RoomControlSwitch(sys.runner)
+    run(sys, SHORT)
+    set_setpoint(sys, 23)
+    run(sys, 60)
+
+    assert switch.extra_restore_state_data.as_dict() == {
+        "baseline": 24, "setpoint": 23, "sent": None, "restore": None}
+
+
+def _echo_records(runner):
+    return dict(runner._setpoint_sent), runner._echo_wait_paused
+
+
+def test_reading_the_sent_set_point_changes_nothing(tracker):
+    """Home Assistant reads it whenever it saves restore data, between ticks."""
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+    sys.client.set_connected(False)
+    sys.clock.now += 600
+    sys.client.set_connected(True)
+    report_status(sys)  # the wait starts again at the next tick, not at a read
+    before = _echo_records(sys.runner)
+
+    assert sys.runner.sent_setpoint == 23
+    assert _echo_records(sys.runner) == before
+
+    run(sys, 60)
+    sys.clock.now += 300  # lapsed, with no tick since
+    before = _echo_records(sys.runner)
+
+    assert sys.runner.sent_setpoint is None
+    assert _echo_records(sys.runner) == before
+
+
+def test_a_send_that_lands_while_home_assistant_is_down_does_not_become_the_baseline(tracker):
+    sys = make_short()
+    switch = switch_platform.RoomControlSwitch(sys.runner)
+    run(sys, SHORT)  # 23 sent, not echoed before the restart
+    saved = switch.extra_restore_state_data.as_dict()
+    assert saved == {"baseline": 24, "setpoint": 24, "sent": 23, "restore": None}
+
+    after = make_system(set_point=23.0)  # it landed while Home Assistant was down
+    _restored_with(switch_platform.RoomControlSwitch(after.runner), "on", saved)
+
+    assert after.runner.baseline == 24
+
+
+@pytest.mark.parametrize("sent", [None, "23", 23.0, 99, True])
+def test_a_missing_or_bad_saved_send_falls_back_to_the_saved_set_point(tracker, sent):
+    sys = make_system(set_point=23.0)
+    _restored_with(switch_platform.RoomControlSwitch(sys.runner), "on",
+                   {"baseline": 24, "setpoint": 24, "sent": sent})
+
+    assert sys.runner.baseline == 23
+
+
+def _off_with_a_restore_waiting():
+    """Room control moved the set-point from 24 to 23, then the switch went
+    off while disconnected: the restore to 24 waits for the connection.
+    Returns the restore data Home Assistant saves."""
+    sys = make_short()
+    switch = switch_platform.RoomControlSwitch(sys.runner)
+    run(sys, SHORT)
+    set_setpoint(sys, 23)
+    run(sys, 60)
+    sys.client.set_connected(False)
+    sys.runner.set_enabled(False)
+    return switch.extra_restore_state_data.as_dict()
+
+
+def _restarted_off(saved, set_point):
+    sys = make_system(set_point=set_point)
+    sys.runner.start()
+    _restored_with(switch_platform.RoomControlSwitch(sys.runner), "off", saved)
+    return sys
+
+
+SENT_BEFORE_SWITCHING_OFF = {"baseline": 24, "setpoint": 24, "sent": 23, "restore": 24}
+
+
+@pytest.mark.parametrize("saved", [None, SENT_BEFORE_SWITCHING_OFF])
+def test_a_restore_still_waiting_goes_back_once_after_a_restart(tracker, saved):
+    """Saved with the switch off: the restore waiting for the connection, or
+    for a send that landed while Home Assistant was down."""
+    saved = saved or _off_with_a_restore_waiting()
+    assert saved["restore"] == 24
+
+    sys = _restarted_off(saved, 23.0)
+    run(sys, 120)
+    assert setpoints_sent(sys) == []  # no fresh status yet
+    report_status(sys)
+    run(sys, 60)
+    assert setpoints_sent(sys) == [24]
+
+    set_setpoint(sys, 24)  # its echo
+    run(sys, 300)
+    assert setpoints_sent(sys) == [24]
+
+
+@pytest.mark.parametrize("saved, set_point", [
+    ({"baseline": 23, "setpoint": 23, "sent": None, "restore": 24}, 25.0),  # changed meanwhile
+    (SENT_BEFORE_SWITCHING_OFF, 24.0),  # the aircon already reports it
+    ({"baseline": 23, "setpoint": 23, "sent": None}, 23.0),  # saved by an older version
+    ({"baseline": 23, "setpoint": 23, "sent": None, "restore": "24"}, 23.0),
+])
+def test_after_a_restart_no_restore_goes_unless_one_is_still_due(tracker, saved, set_point):
+    sys = _restarted_off(saved, set_point)
+    report_status(sys)
+    run(sys, 300)
+
+    assert setpoints_sent(sys) == []
+
+
+def test_after_a_restart_a_set_point_changed_by_hand_before_the_restore_drops_it(tracker):
+    sys = _restarted_off(_off_with_a_restore_waiting(), 23.0)
+    set_setpoint(sys, 25)  # changed on the console before a fresh status
+    run(sys, 60)
+    report_status(sys)
+    run(sys, 300)
+
+    assert setpoints_sent(sys) == []
+
+
+def test_after_a_restart_switching_on_before_the_restore_keeps_the_old_baseline(tracker):
+    sys = _restarted_off(_off_with_a_restore_waiting(), 23.0)
+
+    sys.runner.set_enabled(True)
+
+    assert sys.runner.baseline == 24
+
+
+# A failed set-point send
+
+
+def test_a_failed_set_point_send_raises_nothing_and_is_tried_on_a_later_tick(tracker):
+    sys = make_short()
+    sys.client.fail_sends = True
+
+    run(sys, SHORT)
+    run(sys, 30, every=10)
+    assert setpoints_sent(sys) == [23]
+    run(sys, 30, every=10)
+
+    assert setpoints_sent(sys) == [23, 23]
+
+
+def test_a_change_to_the_value_of_a_failed_send_counts_as_manual(tracker):
+    sys = make_short()
+    sys.client.fail_sends = True
+    run(sys, SHORT)  # 23 fails
+
+    set_setpoint(sys, 23)
+    run(sys, 10, every=10)
+
+    assert sys.runner.baseline == 23
+    assert sys.runner.setpoint.reason.value == "manual_hold"

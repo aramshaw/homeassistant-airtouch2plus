@@ -1,0 +1,251 @@
+"""Issue #74: a simulated house proves the vents-first process end to end.
+
+The real runner and logic drive the made-up house in sim_house.py, a minute
+at a time on a fake clock. Rooms, gains and temperatures are made up. The
+assertions check the order of events, not exact temperatures.
+
+AC1 "the real runner and logic drive the scenarios on a fake clock" -> closed loop (sim_house.House)
+AC2 "vents first, step limits, rooms reach target, trim-back, return to baseline, no hunting" -> closed loop
+AC3 "each scenario under 1 second, no randomness, no real time" -> closed loop (timed; the model has no randomness)
+AC4 "fails without set-point sends: the hot afternoon leaves rooms short" -> the hot-afternoon test
+AC5 "gate passes" -> the gate itself
+
+Comfort is checked within 1 °C of each target once settled, not within the
+deadband: the aircon's set-point moves in whole degrees, so when the right
+set-point falls between two, room control moves between them every few hours
+(#76). With only controlled zones open, the airflow floor can hold one damper
+above the near-minimum setting (#75), so each house here has four zones.
+"""
+import time
+
+import pytest
+from sim_house import House, Room
+
+from custom_components.airtouch2plus.room_control import Config
+
+CONFIG = Config()
+HOUR = 60
+NEAR_MINIMUM = 35  # the lowest damper setting (30) plus one step (5)
+BASELINE = 26
+
+
+def hot_rooms():
+    """The hot afternoon: set-point 26, targets 23-24, every room warm."""
+    return [
+        Room(1, "Room A", 23.0, 27.0),
+        Room(2, "Room B", 23.5, 27.0),
+        Room(3, "Room C", 24.0, 27.0),
+        Room(4, "Room D", 24.0, 27.0),
+    ]
+
+
+def one_hot_room():
+    """Room A gains heat three times as fast; the others start near target."""
+    return [
+        Room(1, "Room A", 23.0, 26.0, leak=0.018),
+        Room(2, "Room B", 23.5, 23.8),
+        Room(3, "Room C", 24.0, 24.2),
+        Room(4, "Room D", 24.0, 24.2),
+    ]
+
+
+def run_house(rooms, minutes, **kwargs):
+    """Run a scenario; fails if it takes a second or more of real time."""
+    on_minute = kwargs.pop("on_minute", None)
+    started = time.perf_counter()
+    house = House(rooms, setpoint=BASELINE, config=kwargs.pop("config", CONFIG), **kwargs)
+    house.run(minutes, on_minute)
+    assert time.perf_counter() - started < 1.0
+    return house
+
+
+def demand(house, record, zone_id):
+    """Cool mode: positive when the room is warmer than its target."""
+    return record.temperatures[zone_id] - house.rooms[zone_id].target
+
+
+def setpoint_moves(house):
+    return [r for r in house.history if r.setpoint_sent is not None]
+
+
+# Shared assertions
+
+
+def assert_vents_first(house):
+    """Every move down follows a room still short with its damper fully open."""
+    for record in setpoint_moves(house):
+        if record.setpoint_sent < record.setpoint:
+            assert any(
+                record.dampers[z] >= 100 and demand(house, record, z) > CONFIG.short_threshold
+                for z in house.rooms
+            ), f"set-point moved down at minute {record.minute} with no short room fully open"
+
+
+def assert_step_rules(house, baseline=BASELINE):
+    """One step each, at least the short time apart, never past the limit."""
+    moves = setpoint_moves(house)
+    previous = None
+    for record in moves:
+        assert abs(record.setpoint_sent - record.setpoint) == CONFIG.setpoint_step
+        assert abs(record.setpoint_sent - baseline) <= CONFIG.max_offset
+        if previous is not None:
+            assert (record.minute - previous.minute) * 60 >= CONFIG.short_time
+        previous = record
+
+
+def assert_move_back_only_when_satisfied(house):
+    """A move back up needs every room satisfied, its damper near the lowest setting."""
+    for record in setpoint_moves(house):
+        if record.setpoint_sent > record.setpoint:
+            assert all(
+                demand(house, record, z) <= CONFIG.deadband + 1e-9 and record.dampers[z] <= NEAR_MINIMUM
+                for z in house.rooms
+            ), f"set-point moved back at minute {record.minute} with a room not satisfied"
+
+
+def assert_no_hunting(house, setpoints_per_hour=3, dampers_per_hour=6):
+    """In any hour: at most `setpoints_per_hour` set-point commands, and no
+    zone more damper commands than the minimum time between changes allows.
+    Over the whole run, at most `dampers_per_hour` per zone on average: half
+    what the minimum time allows. No damper below 5%."""
+    hours = house.minute / HOUR
+    rate_limit = 3600 / CONFIG.min_interval
+    for start in range(0, house.minute, HOUR):
+        hour = house.history[start:start + HOUR]
+        assert sum(r.setpoint_sent is not None for r in hour) <= setpoints_per_hour, f"hour {start // HOUR}"
+        for zone_id in house.rooms:
+            assert sum(zone_id in r.dampers_sent for r in hour) <= rate_limit, f"zone {zone_id}"
+    for zone_id in house.rooms:
+        sent = sum(zone_id in r.dampers_sent for r in house.history)
+        assert sent <= dampers_per_hour * hours, f"zone {zone_id}: {sent} damper commands"
+    for record in house.history:
+        assert all(damper >= 5 for damper in record.dampers_sent.values())
+
+
+def assert_comfortable_from(house, minute, tolerance=1.0):
+    for record in house.history[minute:]:
+        for zone_id in house.rooms:
+            assert abs(demand(house, record, zone_id)) <= tolerance, (
+                f"zone {zone_id} at minute {record.minute}: {record.temperatures[zone_id]} °C")
+
+
+def assert_each_room_reaches_target_by(house, minute):
+    for zone_id in house.rooms:
+        assert any(abs(demand(house, r, zone_id)) <= CONFIG.deadband for r in house.history[:minute]), (
+            f"zone {zone_id} never within the deadband of its target")
+
+
+def assert_trimmed_back(house, zone_id):
+    """The zone opened fully, went below its target, and its damper came down."""
+    history = house.history
+    full = next(i for i, r in enumerate(history) if r.dampers[zone_id] >= 100)
+    cold = next(i for i, r in enumerate(history[full:], full) if demand(house, r, zone_id) < -CONFIG.deadband)
+    assert any(r.dampers.get(zone_id, 100) < 100 for r in history[cold:])
+
+
+# Scenarios
+
+
+def test_hot_afternoon_brings_every_room_to_target_vents_first():
+    """Fails without set-point sends: the aircon's own reading is satisfied
+    at 26 while every room is short, and the dampers have nothing to share."""
+    house = run_house(hot_rooms(), 8 * HOUR)
+
+    assert_each_room_reaches_target_by(house, 2 * HOUR)
+    assert_comfortable_from(house, 2 * HOUR)
+    assert setpoint_moves(house), "the set-point never moved"
+    assert_vents_first(house)
+    assert_step_rules(house)
+    assert_move_back_only_when_satisfied(house)
+    assert_no_hunting(house)
+    for zone_id in house.rooms:
+        assert_trimmed_back(house, zone_id)
+
+
+def test_one_hot_room_opens_first_and_the_others_trim_back():
+    house = run_house(one_hot_room(), 8 * HOUR)
+
+    first_move = setpoint_moves(house)[0]
+    assert first_move.dampers[1] >= 100
+    # The hot room reaches its target. The set-point it needs cools the
+    # others past theirs, the comfortable way: they close down instead.
+    assert any(abs(demand(house, r, 1)) <= CONFIG.deadband for r in house.history[:3 * HOUR])
+    for record in house.history[3 * HOUR:]:
+        assert abs(demand(house, record, 1)) <= 1.0
+        assert all(demand(house, record, z) <= CONFIG.short_threshold for z in (2, 3, 4))
+    assert all(house.history[-1].dampers[z] < 100 for z in (2, 3, 4))
+    assert_vents_first(house)
+    assert_step_rules(house)
+    assert_move_back_only_when_satisfied(house)
+    assert_no_hunting(house)
+
+
+def test_when_the_load_drops_the_set_point_returns_to_baseline():
+    """Hot until hour 4, then the evening cools the house from outside."""
+    house = run_house(hot_rooms(), 10 * HOUR, outside=lambda minute: 36.0 if minute < 4 * HOUR else 20.0)
+
+    assert min(r.setpoint for r in house.history) < BASELINE
+    assert house.history[-1].setpoint == BASELINE
+    assert_vents_first(house)
+    assert_step_rules(house)
+    assert_move_back_only_when_satisfied(house)
+    assert_no_hunting(house)
+
+
+def test_a_damper_changed_by_hand_is_held_for_the_hold_time():
+    def console(house):
+        if house.minute == 2 * HOUR:
+            house.set_damper_by_hand(2, 60)
+
+    house = run_house(hot_rooms(), 5 * HOUR, on_minute=console)
+
+    changed = 2 * HOUR + 1  # the first status showing it
+    held = house.history[changed:changed + HOUR - 1]
+    assert all(2 not in r.dampers_sent for r in held)
+    assert any(2 in r.dampers_sent for r in house.history[changed + HOUR:])
+    assert_no_hunting(house)
+
+
+def test_a_set_point_changed_by_hand_is_held_and_becomes_the_baseline():
+    """Raised by hand to 27 on a hot afternoon: the rooms warm up and a move
+    down falls due within the hour, but the hold keeps room control off the
+    set-point until the hour is up."""
+    def console(house):
+        if house.minute == 2 * HOUR:
+            house.set_setpoint_by_hand(27)
+
+    house = run_house(hot_rooms(), 6 * HOUR, on_minute=console)
+
+    changed = 2 * HOUR + 1
+    held = house.history[changed:changed + HOUR - 1]
+    assert house.runner.baseline == 27
+    assert any(r.dampers[z] >= 100 and demand(house, r, z) > CONFIG.short_threshold
+               for r in held[-HOUR // 2:] for z in house.rooms), "no move fell due during the hold"
+    assert all(r.setpoint_sent is None for r in held)
+    later = [r for r in setpoint_moves(house) if r.minute > changed]
+    assert later, "room control never moved the set-point after the hold"
+    assert all(abs(r.setpoint_sent - 27) <= CONFIG.max_offset for r in later)
+    assert_no_hunting(house)
+
+
+def test_dampers_only_at_the_set_point_limit_leaves_the_rooms_short():
+    """With no room to move the set-point, the dampers open fully and the
+    rooms stay short: the run ends rather than waiting for a target."""
+    from dataclasses import replace
+
+    house = run_house(hot_rooms(), 4 * HOUR, config=replace(CONFIG, max_offset=0))
+
+    last = house.history[-1]
+    assert setpoint_moves(house) == []
+    assert all(last.dampers[z] == 100 for z in house.rooms)
+    assert any(demand(house, last, z) > CONFIG.short_threshold for z in house.rooms)
+
+
+@pytest.mark.parametrize("scenario", [hot_rooms, one_hot_room])
+def test_room_control_sends_nothing_but_dampers_and_the_set_point(scenario):
+    """sim_house fails a run on any other command (a zone's or the aircon's
+    power, mode or fan speed)."""
+    house = run_house(scenario(), 6 * HOUR)
+
+    commands = {name for name, _ in house.client.commands}
+    assert commands <= {"set_damp", "set_setpoint"}

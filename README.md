@@ -35,7 +35,7 @@ In Home Assistant's entity lists, `TCP connection`, `TCP connection uptime`, `Ro
 | Connection | `TCP connection uptime` | sensor | Seconds since the current connection started. 0 while disconnected. |
 | Room control | `Room control` | switch | Turns room control on or off. Off on a fresh install; kept across restarts. |
 | Room control | `Room control status` | sensor | `off`, `active` or `paused`, with the reason and each zone's advice in its attributes. |
-| Room control | `Suggested set-point` | sensor | The aircon set-point room control suggests, or the current one when it suggests no change. |
+| Room control | `Suggested set-point` | sensor | The aircon set-point room control suggests, or the current one when it suggests no change. While the status reads `active`, room control sends it. |
 | Room control | `<zone> suggested damper` | sensor | The damper room control suggests for the zone, or the current one when it suggests no change. While the status reads `active`, room control sends it. Only for zones with a room sensor. |
 | Room control | `<zone> target temperature` | number | The zone's target, 16-30 °C in 0.5 °C steps. Only for zones with a room sensor. |
 
@@ -43,11 +43,9 @@ The climate entity offers the modes and fan speeds the aircon reports. The airco
 
 ## Room control
 
-Room control uses a temperature sensor in each room to decide each zone's damper. Rooms short of their target (too warm when cooling, too cool when heating) get more air, and rooms past it get less. If dampers alone can't get a room to its target, it suggests nudging the aircon's single set-point a degree at a time, and moving it back once every room is satisfied.
+Room control uses a temperature sensor in each room to decide each zone's damper. Rooms short of their target (too warm when cooling, too cool when heating) get more air, and rooms past it get less. If dampers alone can't get a room to its target, it nudges the aircon's single set-point a degree at a time, and moves it back once every room is satisfied.
 
-**With the `Room control` switch on, it moves the zone dampers.** Each damper it sends is a multiple of 5%. It only ever sets dampers: it never turns a zone on or off. The set-point stays a suggestion, shown in the `Suggested set-point` sensor; only you change it. Turning the switch off stops all changes. With the switch off it still shows what it would do, in the suggested damper, suggested set-point and status sensors, and sends nothing.
-
-Planned: room control moving the set-point ([#25](https://github.com/aramshaw/homeassistant-airtouch2plus/issues/25)) when it is switched on.
+**With the `Room control` switch on, it moves the zone dampers and the aircon's set-point.** Dampers go first: the set-point only moves once a room is still short with its damper fully open. Each damper it sends is a multiple of 5%, and each set-point a whole degree. It never turns a zone or the aircon on or off, and never changes the mode or fan speed. Turning the switch off puts the set-point back where it started, if room control had moved it, and then stops all changes. With the switch off it still shows what it would do, in the suggested damper, suggested set-point and status sensors, and sends nothing.
 
 ### Set it up
 
@@ -56,7 +54,7 @@ Planned: room control moving the set-point ([#25](https://github.com/aramshaw/ho
 3. On the second page, set the tuning. The defaults suit most homes; see [the tuning reference](docs/room-control.md).
 4. Turn on the `Room control` switch.
 
-The suggestions update every minute and whenever a room sensor changes, with the switch on or off. Turning the switch on changes the status from `off` to `active`, or `paused` with the reason. After a restart, reload or reconnect it reads `paused` with `waiting_for_status` until the controller sends a fresh status, which can take up to 4 minutes, and nothing is sent before then.
+The suggestions update every minute and whenever a room sensor changes, with the switch on or off. Turning the switch on changes the status from `off` to `active`, or `paused` with the reason. After a restart, reload or reconnect it reads `paused` with `waiting_for_status` until the controller sends a fresh status, which can take up to 4 minutes, and nothing is sent before then. While paused, nothing is sent: no damper and no set-point.
 
 ### How the dampers move
 
@@ -69,10 +67,15 @@ Change a target from the `<zone> target temperature` number, a dashboard, an aut
 
 ### How the set-point moves
 
-- The starting point is the aircon's set-point when you turn the switch on. Changing the set-point yourself makes that the new starting point.
-- A room is short when its damper is fully open and it is still more than 1 °C too warm (cooling) or too cool (heating). Once a room has been short for 20 minutes, it suggests moving the set-point 1 °C: down when cooling, up when heating.
-- It never suggests more than 3 °C from the starting point.
-- Once every room has been at its target, with its damper near the lowest setting, for 20 minutes, it suggests moving back towards the starting point.
+- The starting point is the aircon's set-point when you turn the switch on. It is kept across a restart, unless the set-point was changed while Home Assistant was down (a set-point room control sent that lands meanwhile doesn't count).
+- A room is short when its damper is fully open and it is still more than 0.5 °C too warm (cooling) or too cool (heating). Once a room has been short for 10 minutes, room control moves the set-point 1 °C: down when cooling, up when heating. The next move waits another 10 minutes.
+- It never moves further from the starting point than the "furthest the set-point may move" setting (3 °C by default).
+- Once every room has been at its target, with its damper near the lowest setting, for 20 minutes, it moves back towards the starting point.
+- The aircon occasionally ignores a command. If its status doesn't show the new set-point, room control sends it again a minute later, up to 3 times in all, then logs one warning and stops sending it. Its next move, when the wait is up, is one step from the set-point the aircon shows.
+- If you change the set-point yourself while the switch is on, that becomes the new starting point, and room control leaves the set-point alone for the "manual change wins for" time (an hour by default). A change to the set-point room control sent within 5 minutes of its last send counts as its own: the controller's status can't tell the two apart. After the connection drops, the 5 minutes start again from the first status the controller sends once it's back, so a set-point sent just before the connection dropped is still room control's own.
+- Turning the aircon off doesn't put the set-point back: while the aircon is off, room control leaves it as it is. The aircon starts at room control's set-point next time, and room control moves it back towards the starting point as above, once every room is satisfied. Turning the switch off does put it back, aircon on or off.
+- Turning the switch off sends the starting point back to the aircon once, if room control had moved it. If a set-point room control sent lands after you switch off, the starting point is sent back after it. If the controller is disconnected at the time, it is sent once the connection is back and a fresh status has arrived, unless you change the set-point first. A restart of Home Assistant meanwhile doesn't lose it.
+- With the switch off, these moves show as suggestions in the `Suggested set-point` sensor and nothing is sent.
 
 ### Limits
 

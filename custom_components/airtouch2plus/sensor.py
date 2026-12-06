@@ -195,7 +195,8 @@ class RoomControlSuggestedDamper(_RoomControlSensor):
 
 class RoomControlSuggestedSetpoint(_RoomControlSensor):
     """The set-point room control suggests, or the current one when it
-    suggests no change."""
+    suggests no change. While room control is active, it is the set-point
+    being sent, until the aircon echoes it (#25)."""
 
     _attr_has_entity_name = True
     _attr_name = "Suggested set-point"

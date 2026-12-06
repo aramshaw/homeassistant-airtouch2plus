@@ -291,6 +291,30 @@ def test_the_options_screen_accepts_stale_after_up_to_a_day():
     assert config_flow.TUNING_RANGES["stale_after"][1] == 86400
 
 
+# Issue #25: more responsive supervisor defaults; a saved value is kept as it is
+
+
+def test_the_supervisor_defaults_are_half_a_degree_for_ten_minutes():
+    config = Config()
+
+    assert (config.short_threshold, config.short_time) == (0.5, 600.0)
+    assert (config.setpoint_step, config.max_offset) == (1, 3)
+
+
+def test_saved_supervisor_values_are_kept_even_at_the_old_defaults():
+    """Locks in existing behaviour: unlike stale_after (#68), no stored value
+    is read as the new default."""
+    config = config_from_options({"short_threshold": 1.0, "short_time": 1200.0}).config
+
+    assert (config.short_threshold, config.short_time) == (1.0, 1200.0)
+
+
+def test_the_options_screen_accepts_the_new_supervisor_defaults():
+    for key, value in (("short_threshold", 0.5), ("short_time", 600)):
+        low, high, _ = config_flow.TUNING_RANGES[key]
+        assert low <= value <= high
+
+
 def test_a_zone_saved_without_a_target_gets_the_default_target():
     settings = config_from_options({CONF_ZONES: {"5": {CONF_SENSOR: "sensor.made_up"}}})
 
