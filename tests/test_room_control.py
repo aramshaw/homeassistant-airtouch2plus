@@ -500,7 +500,9 @@ def short_heat(now, zone_id=1):
 
 
 def happy_cool(now, zone_id=1):
-    return zone(zone_id, damper=LOW, temperature=22.1, target=22.0, now=now)
+    """Cool mode, 0.6 °C below its target: clear of the short threshold the
+    comfortable way (#76), with its damper at the lowest setting."""
+    return zone(zone_id, damper=LOW, temperature=21.4, target=22.0, now=now)
 
 
 def moves(out):
@@ -614,7 +616,7 @@ def test_step_back_never_overshoots_baseline_with_a_bigger_step(setpoint, expect
 
 def test_all_satisfied_steps_back_down_in_heat_too():
     def zones(n):
-        return [zone(damper=LOW, temperature=20.9, target=21.0, now=n)]
+        return [zone(damper=LOW, temperature=21.6, target=21.0, now=n)]
 
     out, _, final = supervise_for(
         zones, seconds=SATISFIED_TIME * 6, setpoint=23, baseline=21, aircon=HEAT_ON, apply=True
@@ -644,7 +646,7 @@ def test_satisfied_timer_restarts_when_a_room_leaves_satisfied():
 
 def test_damper_just_above_minimum_still_counts_as_near():
     def zones(n):
-        return [zone(damper=LOW + CONFIG.step, temperature=22.0, target=22.0, now=n)]
+        return [zone(damper=LOW + CONFIG.step, temperature=21.4, target=22.0, now=n)]
 
     out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24)
     assert moves(out) == [(SATISFIED_TIME, 23)]
@@ -652,7 +654,7 @@ def test_damper_just_above_minimum_still_counts_as_near():
 
 def test_one_damper_well_above_minimum_blocks_step_back():
     def zones(n):
-        return [happy_cool(n, 1), zone(2, damper=60, temperature=22.0, target=22.0, now=n)]
+        return [happy_cool(n, 1), zone(2, damper=60, temperature=21.4, target=22.0, now=n)]
 
     out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24)
     assert moves(out) == []
@@ -979,12 +981,12 @@ def test_a_damper_the_floor_does_not_need_still_blocks_the_move_back(dampers, ot
         (40, 40, 40),  # 120: the floor holds none up
     ],
 )
-def test_a_damper_the_floor_does_not_hold_up_blocks_the_move_back_in_the_deadband(dampers):
-    # Every room just inside the deadband. No other zone is open, but the
+def test_a_damper_the_floor_does_not_hold_up_blocks_the_move_back(dampers):
+    # Every room clear below its target (#76). No other zone is open, but the
     # rooms' own dampers already meet the floor: each needs its damper for
     # itself, so the set-point stays.
     def zones(n):
-        return [zone(zone_id, damper=damper, temperature=22.2, target=22.0, now=n)
+        return [zone(zone_id, damper=damper, temperature=21.4, target=22.0, now=n)
                 for zone_id, damper in enumerate(dampers, 1)]
 
     out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24, other_dampers=())
@@ -1093,3 +1095,51 @@ def test_a_pause_keeps_the_floor_on_the_same_zone():
 
     assert history[5] == {1: LOW, 2: 40, 3: LOW}
     assert history[-1] == {1: LOW, 2: 40, 3: LOW}
+
+
+# Issue #76: move the set-point back only with a clear margin.
+#
+# M1 "move back only when every room is further below its target than the short threshold (cooling)" -> unit
+#    (a room in the deadband, at target, or below it but within the threshold holds the set-point)
+# M2 "a room exactly at the margin doesn't count" -> unit (exact, and with floating-point noise)
+# M3 "heat mirrors cool" -> unit
+# M4 "the damper near the lowest setting still counts, with #75's floor need" -> the S3 and #75 tests above,
+#    their rooms now clear of the margin
+# The simulated house (set-point settles, comfort band): test_room_control_closed_loop.py.
+
+
+@pytest.mark.parametrize("temperature", [22.3, 22.0, 21.7, 21.6])
+def test_a_room_within_the_short_threshold_of_its_target_holds_the_set_point(temperature):
+    # Cool, target 22: in the deadband, at target, and below the deadband but
+    # within the short threshold. Room 1 is clear, and both dampers are at the lowest.
+    def zones(n):
+        return [happy_cool(n, 1), zone(2, damper=LOW, temperature=temperature, target=22.0, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24)
+    assert moves(out) == []
+    assert out[-1][1].reason is Reason.HOLDING
+
+
+@pytest.mark.parametrize(
+    "temperature, target",
+    [
+        (21.5, 22.0),  # exactly 0.5 below
+        (15.6, 16.1),  # 0.5 below, though the subtraction gives a hair over 0.5
+    ],
+)
+def test_a_room_exactly_at_the_margin_holds_the_set_point(temperature, target):
+    def zones(n):
+        return [zone(damper=LOW, temperature=temperature, target=target, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24)
+    assert moves(out) == []
+
+
+@pytest.mark.parametrize("temperature", [21.0, 21.4, 21.5])
+def test_heat_holds_the_set_point_until_every_room_is_clear_above_its_target(temperature):
+    # Heat, target 21: at target, within the threshold, and exactly at it.
+    def zones(n):
+        return [zone(damper=LOW, temperature=temperature, target=21.0, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=23, baseline=21, aircon=HEAT_ON)
+    assert moves(out) == []
