@@ -95,13 +95,30 @@ class Platform(enum.StrEnum):
 
 
 class _RestoreEntity:
-    """No last state unless a test sets `async_get_last_state`."""
+    """No last state or extra data unless a test sets `async_get_last_state`
+    or `async_get_last_extra_data`."""
 
     async def async_added_to_hass(self) -> None:
         pass
 
     async def async_get_last_state(self):
         return None
+
+    async def async_get_last_extra_data(self):
+        return None
+
+
+class ExtraStoredData:
+    def as_dict(self) -> dict:
+        raise NotImplementedError
+
+
+class RestoredExtraData(ExtraStoredData):
+    def __init__(self, json_dict: dict) -> None:
+        self.json_dict = json_dict
+
+    def as_dict(self) -> dict:
+        return self.json_dict
 
 
 class ConfigEntryNotReady(Exception):
@@ -240,7 +257,8 @@ def install() -> None:
             async_entries_for_device=lambda *a, **k: [],
             async_entries_for_config_entry=lambda *a, **k: [])
     _module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
-    _module("homeassistant.helpers.restore_state", RestoreEntity=_RestoreEntity)
+    _module("homeassistant.helpers.restore_state", RestoreEntity=_RestoreEntity,
+            ExtraStoredData=ExtraStoredData, RestoredExtraData=RestoredExtraData)
     # Each returns its unsubscribe callable, as in HA.
     _module("homeassistant.helpers.event",
             async_track_time_interval=lambda *a, **k: (lambda: None),
