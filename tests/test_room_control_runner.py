@@ -43,6 +43,7 @@ Coordinator: switching off while disconnected restores the baseline after a fres
 Coordinator: after a restart the baseline is the saved one, not room control's own move -> unit
 Verify: a resend starts the 5-minute echo wait again -> unit
 Verify: the echo wait doesn't run while disconnected or waiting for a fresh status -> unit
+Coordinator: a restore still waiting when Home Assistant stops goes after the restart -> unit
 """
 import asyncio
 import logging
@@ -1851,7 +1852,8 @@ def test_the_switch_saves_the_baseline_and_the_set_point(tracker):
     set_setpoint(sys, 23)
     run(sys, 60)
 
-    assert switch.extra_restore_state_data.as_dict() == {"baseline": 24, "setpoint": 23, "sent": None}
+    assert switch.extra_restore_state_data.as_dict() == {
+        "baseline": 24, "setpoint": 23, "sent": None, "restore": None}
 
 
 def _echo_records(runner):
@@ -1884,7 +1886,7 @@ def test_a_send_that_lands_while_home_assistant_is_down_does_not_become_the_base
     switch = switch_platform.RoomControlSwitch(sys.runner)
     run(sys, SHORT)  # 23 sent, not echoed before the restart
     saved = switch.extra_restore_state_data.as_dict()
-    assert saved == {"baseline": 24, "setpoint": 24, "sent": 23}
+    assert saved == {"baseline": 24, "setpoint": 24, "sent": 23, "restore": None}
 
     after = make_system(set_point=23.0)  # it landed while Home Assistant was down
     _restored_with(switch_platform.RoomControlSwitch(after.runner), "on", saved)
@@ -1899,6 +1901,81 @@ def test_a_missing_or_bad_saved_send_falls_back_to_the_saved_set_point(tracker, 
                    {"baseline": 24, "setpoint": 24, "sent": sent})
 
     assert sys.runner.baseline == 23
+
+
+def _off_with_a_restore_waiting():
+    """Room control moved the set-point from 24 to 23, then the switch went
+    off while disconnected: the restore to 24 waits for the connection.
+    Returns the restore data Home Assistant saves."""
+    sys = make_short()
+    switch = switch_platform.RoomControlSwitch(sys.runner)
+    run(sys, SHORT)
+    set_setpoint(sys, 23)
+    run(sys, 60)
+    sys.client.set_connected(False)
+    sys.runner.set_enabled(False)
+    return switch.extra_restore_state_data.as_dict()
+
+
+def _restarted_off(saved, set_point):
+    sys = make_system(set_point=set_point)
+    sys.runner.start()
+    _restored_with(switch_platform.RoomControlSwitch(sys.runner), "off", saved)
+    return sys
+
+
+SENT_BEFORE_SWITCHING_OFF = {"baseline": 24, "setpoint": 24, "sent": 23, "restore": 24}
+
+
+@pytest.mark.parametrize("saved", [None, SENT_BEFORE_SWITCHING_OFF])
+def test_a_restore_still_waiting_goes_back_once_after_a_restart(tracker, saved):
+    """Saved with the switch off: the restore waiting for the connection, or
+    for a send that landed while Home Assistant was down."""
+    saved = saved or _off_with_a_restore_waiting()
+    assert saved["restore"] == 24
+
+    sys = _restarted_off(saved, 23.0)
+    run(sys, 120)
+    assert setpoints_sent(sys) == []  # no fresh status yet
+    report_status(sys)
+    run(sys, 60)
+    assert setpoints_sent(sys) == [24]
+
+    set_setpoint(sys, 24)  # its echo
+    run(sys, 300)
+    assert setpoints_sent(sys) == [24]
+
+
+@pytest.mark.parametrize("saved, set_point", [
+    ({"baseline": 23, "setpoint": 23, "sent": None, "restore": 24}, 25.0),  # changed meanwhile
+    (SENT_BEFORE_SWITCHING_OFF, 24.0),  # the aircon already reports it
+    ({"baseline": 23, "setpoint": 23, "sent": None}, 23.0),  # saved by an older version
+    ({"baseline": 23, "setpoint": 23, "sent": None, "restore": "24"}, 23.0),
+])
+def test_after_a_restart_no_restore_goes_unless_one_is_still_due(tracker, saved, set_point):
+    sys = _restarted_off(saved, set_point)
+    report_status(sys)
+    run(sys, 300)
+
+    assert setpoints_sent(sys) == []
+
+
+def test_after_a_restart_a_set_point_changed_by_hand_before_the_restore_drops_it(tracker):
+    sys = _restarted_off(_off_with_a_restore_waiting(), 23.0)
+    set_setpoint(sys, 25)  # changed on the console before a fresh status
+    run(sys, 60)
+    report_status(sys)
+    run(sys, 300)
+
+    assert setpoints_sent(sys) == []
+
+
+def test_after_a_restart_switching_on_before_the_restore_keeps_the_old_baseline(tracker):
+    sys = _restarted_off(_off_with_a_restore_waiting(), 23.0)
+
+    sys.runner.set_enabled(True)
+
+    assert sys.runner.baseline == 24
 
 
 # A failed set-point send
