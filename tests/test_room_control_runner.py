@@ -1401,7 +1401,9 @@ def test_an_unechoed_set_point_is_resent_once_per_tick_then_given_up(tracker, ca
     assert len(setpoint_warnings(caplog)) == 1
 
 
-def test_after_giving_up_a_new_desire_is_sent(tracker, caplog):
+def test_after_giving_up_the_next_move_is_one_step_from_the_reported_set_point(tracker, caplog):
+    """The aircon never took 23 and still reports 24: the next move is 23
+    again, one step from 24, not 22."""
     sys = make_short()
     run(sys, SHORT)
     run(sys, SHORT - 60)  # 23 sent three times, then given up
@@ -1410,8 +1412,19 @@ def test_after_giving_up_a_new_desire_is_sent(tracker, caplog):
     with caplog.at_level(logging.WARNING):
         run(sys, 60)  # a short time after the move: the next step
 
-    assert setpoints_sent(sys) == [23, 23, 23, 22]
+    assert setpoints_sent(sys) == [23, 23, 23, 23]
+    assert (sys.runner.setpoint.current, sys.runner.setpoint.suggested) == (24, 23)
     assert setpoint_warnings(caplog) == []
+
+
+def test_a_move_due_while_the_echo_is_pending_steps_from_the_set_point_sent(tracker):
+    """With a short time shorter than the tries take, the next move falls due
+    while 23 is still unechoed: it steps on from 23, the set-point sent."""
+    sys = make_short(config=Config(short_time=120.0))
+
+    run(sys, 240)  # 23 at 120 s, sent again at 180 s, the next move at 240 s
+
+    assert setpoints_sent(sys) == [23, 23, 22]
 
 
 def test_a_late_echo_after_a_resend_is_not_a_manual_change(tracker):
@@ -1426,18 +1439,35 @@ def test_a_late_echo_after_a_resend_is_not_a_manual_change(tracker):
     assert sys.runner.setpoint.reason.value != "manual_hold"
 
 
-def test_a_late_echo_of_an_older_set_point_is_not_a_manual_change(tracker):
+def test_a_late_echo_after_giving_up_is_not_a_manual_change(tracker):
     sys = make_short()
-    run(sys, 2 * SHORT)  # 23 given up, then 22 sent
-    assert setpoints_sent(sys)[-1] == 22
+    run(sys, SHORT + 180)  # 23 sent three times, then given up
+    assert setpoints_sent(sys) == [23, 23, 23]
 
-    set_setpoint(sys, 23)  # the first one, late
+    set_setpoint(sys, 23)  # the aircon took it after all
     run(sys, 60)
-    assert (sys.runner.baseline, sys.runner.setpoint.suggested) == (24, 22)
 
-    set_setpoint(sys, 22)
+    assert sys.runner.baseline == 24
+    advice = sys.runner.setpoint
+    assert advice.reason.value != "manual_hold"
+    assert (advice.current, advice.change) == (23, False)
+
+
+def test_after_a_pause_a_change_by_hand_to_the_unechoed_value_is_manual(tracker):
+    """23 was sent and never echoed, then the aircon was off for 10 minutes.
+    Setting 23 by hand afterwards is the user's change, not a late echo."""
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent
+    sys.client.aircons_by_id[0].status.power = AcPower.OFF
+    run(sys, 600)
+    assert setpoints_sent(sys) == [23]
+
+    sys.client.aircons_by_id[0].status.power = AcPower.ON
+    set_setpoint(sys, 23)  # changed on the console as it comes back on
     run(sys, 60)
-    assert (sys.runner.baseline, sys.runner.setpoint.change) == (24, False)
+
+    assert sys.runner.baseline == 23
+    assert sys.runner.setpoint.reason.value == "manual_hold"
 
 
 def test_a_set_point_changed_by_hand_becomes_the_baseline_and_holds_the_supervisor(tracker):
@@ -1480,6 +1510,59 @@ def test_turning_the_switch_off_restores_the_baseline_once_then_nothing(tracker)
 
     assert setpoints_sent(sys) == [23, 24]
     assert {name for name, _ in sys.client.aircons_by_id[0].calls} == {"set_setpoint"}
+
+
+def test_switched_off_with_a_send_in_flight_the_baseline_goes_back_once_it_lands(tracker):
+    sys = make_short()
+    run(sys, SHORT)  # 23 sent; the aircon still reports 24
+
+    sys.runner.set_enabled(False)
+    run(sys, 60)
+    set_setpoint(sys, 23)  # the send lands after switching off
+    run(sys, 60)
+    assert setpoints_sent(sys) == [23, 24]
+
+    set_setpoint(sys, 24)  # the restore's echo
+    run(sys, 4 * SHORT)
+    assert setpoints_sent(sys) == [23, 24]
+    assert sys.runner.baseline == 24
+
+
+def test_a_failed_restore_is_tried_again(tracker):
+    sys = make_short()
+    run(sys, SHORT)
+    set_setpoint(sys, 23)
+    run(sys, 60)
+
+    sys.client.fail_sends = True
+    sys.runner.set_enabled(False)  # the restore to 24 fails
+    assert setpoints_sent(sys) == [23, 24]
+    sys.client.fail_sends = False
+    run(sys, 60)
+    assert setpoints_sent(sys) == [23, 24, 24]
+
+    set_setpoint(sys, 24)
+    run(sys, 300)
+    assert setpoints_sent(sys) == [23, 24, 24]
+
+
+def test_switched_back_on_before_the_restore_went_the_old_baseline_stays(tracker):
+    """Room control's own move to 23 must not become the baseline."""
+    sys = make_short()
+    run(sys, SHORT)
+    set_setpoint(sys, 23)
+    run(sys, 60)
+    sys.client.set_connected(False)
+    sys.runner.set_enabled(False)  # the restore waits for the connection
+    run(sys, 60)
+
+    sys.runner.set_enabled(True)
+    sys.client.set_connected(True)
+    report_status(sys)
+    run(sys, 60)
+
+    assert sys.runner.baseline == 24
+    assert setpoints_sent(sys) == [23]
 
 
 def test_turning_the_switch_off_without_a_move_sends_nothing(tracker):
@@ -1637,7 +1720,29 @@ def test_the_switch_saves_the_baseline_and_the_set_point(tracker):
     set_setpoint(sys, 23)
     run(sys, 60)
 
-    assert switch.extra_restore_state_data.as_dict() == {"baseline": 24, "setpoint": 23}
+    assert switch.extra_restore_state_data.as_dict() == {"baseline": 24, "setpoint": 23, "sent": None}
+
+
+def test_a_send_that_lands_while_home_assistant_is_down_does_not_become_the_baseline(tracker):
+    sys = make_short()
+    switch = switch_platform.RoomControlSwitch(sys.runner)
+    run(sys, SHORT)  # 23 sent, not echoed before the restart
+    saved = switch.extra_restore_state_data.as_dict()
+    assert saved == {"baseline": 24, "setpoint": 24, "sent": 23}
+
+    after = make_system(set_point=23.0)  # it landed while Home Assistant was down
+    _restored_with(switch_platform.RoomControlSwitch(after.runner), "on", saved)
+
+    assert after.runner.baseline == 24
+
+
+@pytest.mark.parametrize("sent", [None, "23", 99, True])
+def test_a_missing_or_bad_saved_send_falls_back_to_the_saved_set_point(tracker, sent):
+    sys = make_system(set_point=23.0)
+    _restored_with(switch_platform.RoomControlSwitch(sys.runner), "on",
+                   {"baseline": 24, "setpoint": 24, "sent": sent})
+
+    assert sys.runner.baseline == 23
 
 
 # A failed set-point send

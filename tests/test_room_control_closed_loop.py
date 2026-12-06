@@ -207,17 +207,24 @@ def test_a_damper_changed_by_hand_is_held_for_the_hold_time():
 
 
 def test_a_set_point_changed_by_hand_is_held_and_becomes_the_baseline():
+    """Raised by hand to 27 on a hot afternoon: the rooms warm up and a move
+    down falls due within the hour, but the hold keeps room control off the
+    set-point until the hour is up."""
     def console(house):
         if house.minute == 2 * HOUR:
-            house.set_setpoint_by_hand(25)
+            house.set_setpoint_by_hand(27)
 
     house = run_house(hot_rooms(), 6 * HOUR, on_minute=console)
 
     changed = 2 * HOUR + 1
-    assert house.runner.baseline == 25
-    assert all(r.setpoint_sent is None for r in house.history[changed:changed + HOUR - 1])
-    later = setpoint_moves(house)
-    assert all(abs(r.setpoint_sent - 25) <= CONFIG.max_offset for r in later if r.minute > changed)
+    held = house.history[changed:changed + HOUR - 1]
+    assert house.runner.baseline == 27
+    assert any(r.dampers[z] >= 100 and demand(house, r, z) > CONFIG.short_threshold
+               for r in held[-HOUR // 2:] for z in house.rooms), "no move fell due during the hold"
+    assert all(r.setpoint_sent is None for r in held)
+    later = [r for r in setpoint_moves(house) if r.minute > changed]
+    assert later, "room control never moved the set-point after the hold"
+    assert all(abs(r.setpoint_sent - 27) <= CONFIG.max_offset for r in later)
     assert_no_hunting(house)
 
 
