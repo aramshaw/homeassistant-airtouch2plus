@@ -1,15 +1,19 @@
-"""Runs room control inside Home Assistant (#23, #24).
+"""Runs room control inside Home Assistant (#23, #24, #25).
 
 Builds a snapshot from the client and from the room sensors' states, runs the
 logic in room_control.py and keeps the results for the room control sensors.
 Ticks on a timer and whenever a mapped room sensor changes.
 
 With the Room control switch on, it sends each recommended damper change to
-its zone (#24). That is the only command it sends: never a zone's power, and
-never the set-point, which stays a suggestion. Nothing is sent while the
-switch is off, while a pause holds, before a fresh status has arrived since
-start-up or the last reconnect, or to a zone whose damper was changed by hand
-within the manual hold time.
+its zone (#24) and the supervisor's set-point to the aircon (#25). Those are
+the only commands it sends: never a zone's or the aircon's power, mode or
+fan speed. Nothing is sent while a pause holds, before a fresh status has
+arrived since start-up or the last reconnect, to a zone whose damper was
+changed by hand within the manual hold time, or a set-point within the
+manual hold time of a set-point change made by hand.
+
+Switching off sends one command: the set-point back to the baseline, if room
+control had moved it. After that, nothing is sent while the switch is off.
 """
 from __future__ import annotations
 
@@ -29,6 +33,8 @@ from homeassistant.helpers.event import (
 )
 
 from .room_control import (
+    SETPOINT_MAX,
+    SETPOINT_MIN,
     Aircon,
     Mode,
     Reason,
@@ -53,6 +59,12 @@ PAUSED = "paused"
 
 # The controller's damper step: every damper sent is a multiple of it.
 DAMPER_STEP = 5
+
+# A set-point the aircon hasn't echoed is sent again once this long has
+# passed, and given up after this many sends until the set-point wanted
+# changes. The aircon occasionally ignores a control frame (#25).
+SETPOINT_RESEND_AFTER = 60.0  # seconds
+SETPOINT_TRIES = 3
 
 # Reasons that mean the zone isn't being controlled at the moment.
 PAUSE_REASONS = frozenset({
@@ -125,6 +137,19 @@ class RoomControlRunner:
         self._sent: dict[int, int] = {}  # the damper last sent to a zone, until the zone changes
         self._hold_until: dict[int, float] = {}  # manual hold, by zone id
         self._send_failing = False
+        # Set-point control (#25). `_desired` is the set-point room control
+        # is driving, kept until the aircon echoes it: the supervisor works
+        # from it meanwhile, not from the set-point the aircon still reports.
+        self._desired: int | None = None
+        self._desired_reason: Reason | None = None
+        self._tries = 0  # sends of `_desired`
+        self._last_send: float | None = None
+        self._gave_up = False
+        self._setpoint_sent: set[int] = set()  # sent and not failed, until an echo
+        self._setpoint_hold_until: float | None = None  # manual hold of the set-point
+        self._restore_to: int | None = None  # the baseline to send back after switching off
+        self._restored: tuple[int, int] | None = None  # (baseline, set-point) before a restart
+        self._setpoint_failing = False
         # The library replaces a status object with each status it receives,
         # so a status that is not one of these has arrived since. The aircon
         # status setup waited for doesn't count: the first command waits for
@@ -166,12 +191,41 @@ class RoomControlRunner:
     def set_enabled(self, enabled: bool) -> None:
         """Switching on keeps the aircon's set-point as the baseline: while
         off, the baseline follows the set-point (see `_supervise`). Switching
-        off ends any manual hold. Restoring the switch on at start-up sends
-        nothing until a fresh status arrives (see `_has_fresh_status`)."""
+        off ends any manual hold, and sends the baseline back once if room
+        control had moved the set-point (see `_send_restore`). Restoring the
+        switch on at start-up sends nothing until a fresh status arrives
+        (see `_has_fresh_status`)."""
+        if self.enabled and not enabled:
+            current = self._current_setpoint()
+            if self.baseline is not None and current is not None and (
+                    current != self.baseline or self._desired is not None):
+                self._restore_to = self.baseline
+        elif enabled and not self.enabled:
+            self._setpoint_sent.clear()
+            if self._restore_to is not None:
+                # Back on before the baseline went out: it is still the baseline.
+                self.baseline, self._restore_to = self._restore_to, None
         self.enabled = enabled
         if not enabled:
             self._hold_until.clear()
+            self._setpoint_hold_until = None
+            self._drop_desire()
         self.tick()
+
+    def restore(self, baseline, setpoint) -> None:
+        """The baseline and the aircon's set-point saved before a restart
+        (see the switch). If the aircon still reports that set-point, the
+        saved baseline stays the baseline: the set-point may be room
+        control's own move. Otherwise someone changed it meanwhile, and it
+        becomes the baseline."""
+        values = (baseline, setpoint)
+        if all(type(v) is int and SETPOINT_MIN <= v <= SETPOINT_MAX for v in values):
+            self._restored = values
+
+    @property
+    def last_setpoint(self) -> int | None:
+        """The aircon's set-point at the last tick."""
+        return self._last_setpoint
 
     @callback
     def _on_timer(self, _now) -> None:
@@ -205,7 +259,7 @@ class RoomControlRunner:
     @callback
     def tick(self) -> None:
         """One control step. Computes advice whether the switch is on or off,
-        and with it on, sends the damper changes."""
+        and with it on, sends the damper changes and the set-point."""
         aircon = self.client.aircons_by_id[self.ac_id]
         now = self._clock()
         held = self._held_zones(now)
@@ -247,7 +301,7 @@ class RoomControlRunner:
             else replace(state, last_change=previous.get(zone_id, ZoneState()).last_change)
             for zone_id, state in zone_state.items()
         }
-        self.setpoint = self._supervise(snapshot)
+        self.setpoint = self._supervise(snapshot, controlling)
         self.status, self.reason = self._status(snapshot)
         for listener in list(self._listeners):
             listener()
@@ -314,33 +368,143 @@ class RoomControlRunner:
         set_point = self.client.aircons_by_id[self.ac_id].status.set_point
         return None if set_point is None else int(round(set_point))
 
-    def _supervise(self, snapshot: Snapshot) -> SetpointAdvice | None:
+    def _supervise(self, snapshot: Snapshot, controlling: bool) -> SetpointAdvice | None:
         current = self._current_setpoint()
         if current is None:
             return None
+        now = snapshot.now
         changed = self._last_setpoint is not None and current != self._last_setpoint
+        # The aircon echoing a set-point room control sent: late, or after a
+        # resend, it is still room control's own change.
+        own = current in self._setpoint_sent
+        # Advisory: the suggestion applied by hand.
         applied = (
-            changed and self.setpoint is not None and self.setpoint.change
-            and current == self.setpoint.suggested
+            changed and not own and self._desired is None and self.setpoint is not None
+            and self.setpoint.change and current == self.setpoint.suggested
         )
-        if not self.enabled or self.baseline is None:
+        if not self.enabled:
             self.baseline = current
-        elif changed and not applied:
-            # Changed, and not to what the logic suggested: a manual change.
+            if changed and not own:
+                self._restore_to = None  # changed by hand since switching off: it stays
+        elif self.baseline is None:
+            self.baseline = self._baseline_at_start(current)
+        elif changed and not own and not applied:
+            # Changed, and not by room control: a manual change. It becomes
+            # the baseline and wins for the manual hold time.
             self.baseline = current
+            self._setpoint_hold_until = now + self.settings.manual_hold
+            self._setpoint_sent.clear()
+            self._drop_desire()
+        if own and current == self._desired:
+            self._setpoint_sent.clear()
+            self._drop_desire()  # echoed: done
         if applied:
             # The suggestion was applied: restart the timers, as a move does.
             self._setpoint_state = SetpointState()
         self._last_setpoint = current
 
-        # Nothing is applied in advisory mode, so a suggested move must not
-        # restart the timers: the suggestion stays until it is applied or no
-        # longer holds, and other rooms' timers keep running meanwhile.
+        if self._setpoint_hold_until is not None and now >= self._setpoint_hold_until:
+            self._setpoint_hold_until = None
+        if self._setpoint_hold_until is not None:
+            self._setpoint_state = SetpointState()
+            return SetpointAdvice(current, current, False, Reason.MANUAL_HOLD)
+
+        if not controlling:
+            self._drop_desire()
+            if not self.enabled:
+                self._send_restore(current)
+            # Nothing is applied here, so a suggested move must not restart
+            # the timers: the suggestion stays until it is applied or no
+            # longer holds, and other rooms' timers keep running meanwhile.
+            rec, self._setpoint_state = supervise(
+                snapshot, current, self.baseline, self._setpoint_state, self.settings.config,
+                restart_timers=False)
+            suggested = current if rec.setpoint is None else rec.setpoint
+            return SetpointAdvice(current, suggested, rec.setpoint is not None, rec.reason)
+
+        # Driving the set-point: until the aircon echoes it, the supervisor
+        # works from the set-point sent, not from the one still reported.
+        working = current if self._desired is None else self._desired
         rec, self._setpoint_state = supervise(
-            snapshot, current, self.baseline, self._setpoint_state, self.settings.config,
-            restart_timers=False)
-        suggested = current if rec.setpoint is None else rec.setpoint
-        return SetpointAdvice(current, suggested, rec.setpoint is not None, rec.reason)
+            snapshot, working, self.baseline, self._setpoint_state, self.settings.config)
+        if rec.reason is Reason.NO_ROOMS:
+            self._drop_desire()
+        elif rec.setpoint is not None:
+            self._drop_desire()
+            if rec.setpoint != current:
+                self._desired, self._desired_reason = rec.setpoint, rec.reason
+        if self._desired is None:
+            return SetpointAdvice(current, current, False, rec.reason)
+        self._send_setpoint(now)
+        reason = rec.reason if rec.setpoint is not None else self._desired_reason
+        return SetpointAdvice(current, self._desired, True, reason)
+
+    def _baseline_at_start(self, current: int) -> int:
+        restored, self._restored = self._restored, None
+        if restored is not None and restored[1] == current:
+            return restored[0]
+        return current
+
+    def _drop_desire(self) -> None:
+        self._desired = self._desired_reason = None
+        self._tries = 0
+        self._last_send = None
+        self._gave_up = False
+
+    def _send_setpoint(self, now: float) -> None:
+        """Send the set-point wanted, in whole degrees. At most once per
+        tick, again after `SETPOINT_RESEND_AFTER` while the aircon doesn't
+        echo it, and not after `SETPOINT_TRIES` sends until it changes."""
+        if self._gave_up:
+            return
+        if self._last_send is not None and now - self._last_send < SETPOINT_RESEND_AFTER:
+            return
+        value = self._desired
+        if self._tries >= SETPOINT_TRIES:
+            self._gave_up = True
+            _LOGGER.warning(
+                "The aircon did not take room control's set-point of %s °C after %s tries; "
+                "room control stops sending it until the set-point it wants changes",
+                value, self._tries)
+            return
+        self._tries += 1
+        self._last_send = now
+        self._setpoint_sent.add(value)
+        self.hass.async_create_task(
+            self._async_set_setpoint(value), "AirTouch room control set-point")
+
+    def _send_restore(self, current: int) -> None:
+        """After switching off, send the baseline once: with the connection
+        up and a fresh status since start-up or the last reconnect, whether
+        the aircon is on or off (the command leaves its power and mode as
+        they are). Dropped if the set-point is changed by hand first."""
+        if self._restore_to is None or not self.client.connected or not self._has_fresh_status():
+            return
+        value, self._restore_to = self._restore_to, None
+        if value != current:
+            self.hass.async_create_task(
+                self._async_set_setpoint(value, restore=True), "AirTouch room control set-point")
+
+    async def _async_set_setpoint(self, value: int, restore: bool = False) -> None:
+        """Only the set-point: the aircon's power, mode and fan speed are
+        left as they are. A failed send is logged once until a send
+        succeeds; it drops its record, so a change to that value counts as
+        a manual change. A failed restore is tried again on a later tick."""
+        try:
+            await self.client.aircons_by_id[self.ac_id].set_setpoint(value)
+        except Exception as err:
+            self._setpoint_sent.discard(value)
+            if restore and not self.enabled and self._restore_to is None:
+                self._restore_to = value
+            if self._setpoint_failing:
+                _LOGGER.debug("Room control could not set the set-point: %s", err)
+            else:
+                self._setpoint_failing = True
+                _LOGGER.warning(
+                    "Room control could not set the set-point (%s); it tries again later", err)
+            return
+        self._setpoint_failing = False
+        _LOGGER.debug("Room control set the set-point to %s °C", value)
 
     def _status(self, snapshot: Snapshot) -> tuple[str, Reason | None]:
         if not self.enabled:

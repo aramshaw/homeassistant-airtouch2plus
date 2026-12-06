@@ -80,8 +80,9 @@ class Config:
     # A backstop for a sensor that is still "available" but silent. Sensors
     # that report only on change can be quiet for hours in a steady room.
     stale_after: float = 21600.0  # seconds
-    short_threshold: float = 1.0  # °C beyond target, the wrong way, that counts as short
-    short_time: float = 1200.0  # seconds a room must stay short
+    # A saved value is kept as it is: only unsaved installs get these (#25).
+    short_threshold: float = 0.5  # °C beyond target, the wrong way, that counts as short
+    short_time: float = 600.0  # seconds a room must stay short
     satisfied_time: float = 1200.0  # seconds every room must stay satisfied
     setpoint_step: int = 1  # °C per set-point move
     max_offset: int = 3  # °C either side of baseline
