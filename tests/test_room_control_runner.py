@@ -1793,10 +1793,11 @@ def test_no_set_point_move_while_the_short_rooms_damper_is_below_100(tracker, da
 
 def restored_below_baseline(damper):
     """After a restart, the aircon at 23 °C, room control's own move from a
-    baseline of 24. Room A sits at its target with its damper at `damper`."""
+    baseline of 24. Room A sits 0.6 °C below its target, clear of the short
+    threshold (#76), with its damper at `damper`."""
     sys = make_system(set_point=23.0)
     sys.client.groups_by_id[1].status.damp = damper
-    sys.states.set(ROOM_A, 22.0)
+    sys.states.set(ROOM_A, 21.4)
     sys.runner.start()
     _restored_with(switch_platform.RoomControlSwitch(sys.runner), "on", {"baseline": 24, "setpoint": 23})
     report_status(sys)
@@ -1808,7 +1809,7 @@ def test_no_move_back_while_a_damper_is_above_the_near_minimum(tracker, damper, 
     """Near the minimum is the lowest damper setting (30) plus one step (5)."""
     sys = restored_below_baseline(damper)
 
-    run(sys, 2 * SATISFIED, temperature=22.0)
+    run(sys, 2 * SATISFIED, temperature=21.4)
 
     assert setpoints_sent(sys)[:1] == sent  # never echoed: the first send is enough
 

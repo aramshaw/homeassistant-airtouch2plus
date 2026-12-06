@@ -336,11 +336,14 @@ def supervise(
         for z in rooms
         if z.damper >= 100 and _demand(mode, z) > config.short_threshold + _EPSILON
     }
-    # A damper counts as near the lowest setting as far as the airflow floor
-    # needs it: the floor, not the room, is why it is open (#75).
+    # Satisfied mirrors short: every room more than the short threshold past
+    # its target the comfortable way, so the set-point doesn't swing between
+    # two degrees when the right one lies between them (#76). A damper counts as near the lowest setting as far
+    # as the airflow floor needs it: the floor, not the room, is why it is
+    # open (#75).
     near_minimum = _lowest(config) + config.step
     satisfied = all(
-        _demand(mode, z) <= config.deadband + _EPSILON
+        _demand(mode, z) < -config.short_threshold - _EPSILON
         and z.damper <= max(near_minimum, _floor_need(snapshot, z, config))
         for z in rooms
     )

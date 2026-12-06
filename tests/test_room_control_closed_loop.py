@@ -10,14 +10,20 @@ AC3 "each scenario under 1 second, no randomness, no real time" -> closed loop (
 AC4 "fails without set-point sends: the hot afternoon leaves rooms short" -> the hot-afternoon test
 AC5 "gate passes" -> the gate itself
 
-Comfort is checked within 1 °C of each target once settled, not within the
-deadband: the aircon's set-point moves in whole degrees, so when the right
-set-point falls between two, room control moves between them every few hours
-(#76). Most houses here have four zones, so the airflow floor stays out of the
-way. With only three zones open the floor holds one damper above the
-near-minimum setting: the three-zone house covers that (#75).
+Comfort is checked within the band the move-back rule gives (#76), not within
+the deadband: the aircon's set-point moves in whole degrees, so when the right
+set-point falls between two, room control stays on the cooler one (cooling).
+Once settled, no room is more than the short threshold warmer than its target.
+Cooler than target, a room can go further: the set-point moves back only once
+every room is more than the short threshold cooler than its target. Most
+houses here have four zones, so the airflow floor stays out of the way. With
+only three zones open the floor holds one damper above the near-minimum
+setting: the three-zone houses cover that (#75).
 
 #75 "with only controlled zones open, the set-point moves back and the floor keeps the same zone" -> closed loop
+#76 AC1 "hot afternoon: once settled, the set-point stays on one value" -> closed loop (four and three zones)
+#76 AC2 "each room within a stated, documented band" -> closed loop (assert_comfortable_from; docs/room-control.md)
+#76 AC3 "vents first, step limits and return to baseline still hold" -> the shared assertions, every scenario
 """
 import time
 
@@ -115,12 +121,13 @@ def floor_need(record, zone_id):
 
 
 def assert_move_back_only_when_satisfied(house):
-    """A move back up needs every room satisfied, its damper near the lowest
-    setting or no higher than the airflow floor needs it (#75)."""
+    """A move back up needs every room more than the short threshold cooler
+    than its target (#76), its damper near the lowest setting or no higher
+    than the airflow floor needs it (#75)."""
     for record in setpoint_moves(house):
         if record.setpoint_sent > record.setpoint:
             assert all(
-                demand(house, record, z) <= CONFIG.deadband + 1e-9
+                demand(house, record, z) < -CONFIG.short_threshold - 1e-9
                 and record.dampers[z] <= max(NEAR_MINIMUM, floor_need(record, z))
                 for z in house.rooms
             ), f"set-point moved back at minute {record.minute} with a room not satisfied"
@@ -145,11 +152,20 @@ def assert_no_hunting(house, setpoints_per_hour=3, dampers_per_hour=6):
         assert all(damper >= 5 for damper in record.dampers_sent.values())
 
 
-def assert_comfortable_from(house, minute, tolerance=1.0):
+def assert_comfortable_from(house, minute, cooler=1.0):
+    """From `minute` on, no room more than the short threshold warmer than its
+    target (#76), and none more than `cooler` °C cooler (None: no limit)."""
     for record in house.history[minute:]:
         for zone_id in house.rooms:
-            assert abs(demand(house, record, zone_id)) <= tolerance, (
+            off = demand(house, record, zone_id)
+            assert off <= CONFIG.short_threshold and (cooler is None or off >= -cooler), (
                 f"zone {zone_id} at minute {record.minute}: {record.temperatures[zone_id]} °C")
+
+
+def assert_settled_from(house, minute):
+    """No set-point move from `minute` on (#76)."""
+    late = [r.minute for r in setpoint_moves(house) if r.minute >= minute]
+    assert late == [], f"the set-point moved at minutes {late}"
 
 
 def assert_each_room_reaches_target_by(house, minute):
@@ -177,12 +193,29 @@ def test_hot_afternoon_brings_every_room_to_target_vents_first():
     assert_each_room_reaches_target_by(house, 2 * HOUR)
     assert_comfortable_from(house, 2 * HOUR)
     assert setpoint_moves(house), "the set-point never moved"
+    assert_settled_from(house, 2 * HOUR)
     assert_vents_first(house)
     assert_step_rules(house)
     assert_move_back_only_when_satisfied(house)
     assert_no_hunting(house)
     for zone_id in house.rooms:
         assert_trimmed_back(house, zone_id)
+
+
+def test_hot_afternoon_with_only_three_zones_open_settles_too():
+    """#76, with #75's airflow floor in play: three zones and nothing else
+    open, so the floor holds one damper up and its room runs cooler than the
+    others. Before #76 the set-point moved between two degrees every few hours."""
+    house = run_house(three_alike_rooms(), 8 * HOUR)
+
+    assert_each_room_reaches_target_by(house, 2 * HOUR)
+    assert_comfortable_from(house, 2 * HOUR, cooler=2.0)  # the floor's room runs about 1.5 °C cool
+    assert setpoint_moves(house), "the set-point never moved"
+    assert_settled_from(house, 2 * HOUR)
+    assert_vents_first(house)
+    assert_step_rules(house)
+    assert_move_back_only_when_satisfied(house)
+    assert_no_hunting(house)
 
 
 def test_one_hot_room_opens_first_and_the_others_trim_back():
