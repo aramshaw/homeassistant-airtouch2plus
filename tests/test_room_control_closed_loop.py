@@ -13,8 +13,11 @@ AC5 "gate passes" -> the gate itself
 Comfort is checked within 1 °C of each target once settled, not within the
 deadband: the aircon's set-point moves in whole degrees, so when the right
 set-point falls between two, room control moves between them every few hours
-(#76). With only controlled zones open, the airflow floor can hold one damper
-above the near-minimum setting (#75), so each house here has four zones.
+(#76). Most houses here have four zones, so the airflow floor stays out of the
+way. With only three zones open the floor holds one damper above the
+near-minimum setting: the three-zone house covers that (#75).
+
+#75 "with only controlled zones open, the set-point moves back and the floor keeps the same zone" -> closed loop
 """
 import time
 
@@ -37,6 +40,12 @@ def hot_rooms():
         Room(3, "Room C", 24.0, 27.0),
         Room(4, "Room D", 24.0, 27.0),
     ]
+
+
+def three_hot_rooms():
+    """As the hot afternoon, with only three zones and nothing else open: at
+    the lowest setting they add up to 90, under the airflow floor (#75)."""
+    return hot_rooms()[:3]
 
 
 def one_hot_room():
@@ -93,12 +102,22 @@ def assert_step_rules(house, baseline=BASELINE):
         previous = record
 
 
+def floor_hold(house):
+    """The damper the airflow floor holds one zone at when every other zone
+    sits at the lowest setting (#75). Every zone in these houses is controlled."""
+    lowest = NEAR_MINIMUM - CONFIG.step
+    need = CONFIG.airflow_floor - lowest * (len(house.rooms) - 1)
+    return min(100, max(lowest, -(-need // CONFIG.step) * CONFIG.step))
+
+
 def assert_move_back_only_when_satisfied(house):
-    """A move back up needs every room satisfied, its damper near the lowest setting."""
+    """A move back up needs every room satisfied, its damper near the lowest
+    setting or no higher than the airflow floor holds it (#75)."""
+    allowed = max(NEAR_MINIMUM, floor_hold(house))
     for record in setpoint_moves(house):
         if record.setpoint_sent > record.setpoint:
             assert all(
-                demand(house, record, z) <= CONFIG.deadband + 1e-9 and record.dampers[z] <= NEAR_MINIMUM
+                demand(house, record, z) <= CONFIG.deadband + 1e-9 and record.dampers[z] <= allowed
                 for z in house.rooms
             ), f"set-point moved back at minute {record.minute} with a room not satisfied"
 
@@ -190,6 +209,35 @@ def test_when_the_load_drops_the_set_point_returns_to_baseline():
     assert_step_rules(house)
     assert_move_back_only_when_satisfied(house)
     assert_no_hunting(house)
+
+
+def test_with_only_controlled_zones_open_the_set_point_returns_to_baseline():
+    """#75: three zones and nothing else open. Once the load drops, the rooms
+    are satisfied with every damper at the lowest setting but one, which the
+    airflow floor holds up. The set-point still returns to the baseline, and
+    the floor keeps holding up the same zone instead of swapping zones."""
+    evening = 4 * HOUR
+    house = run_house(three_hot_rooms(), 10 * HOUR, outside=lambda minute: 36.0 if minute < evening else 20.0)
+
+    assert min(r.setpoint for r in house.history) < BASELINE
+    assert house.history[-1].setpoint == BASELINE
+    assert_vents_first(house)
+    assert_step_rules(house)
+    assert_move_back_only_when_satisfied(house)
+    assert_no_hunting(house)
+
+    # The evening: from the first minute the floor holds a zone up, the same zone holds it.
+    held = [
+        {z for z, damper in r.dampers.items() if damper > NEAR_MINIMUM}
+        for r in house.history[evening:]
+        if all(damper <= floor_hold(house) for damper in r.dampers.values())
+    ]
+    held = [zones for zones in held if zones]
+    assert held, "the floor never held a zone up"
+    assert all(zones == held[0] for zones in held), "the floor moved to another zone"
+    for zone_id in house.rooms:
+        late = sum(zone_id in r.dampers_sent for r in house.history[-4 * HOUR:])
+        assert late <= 2, f"zone {zone_id}: {late} damper commands in the last four hours"
 
 
 def test_a_damper_changed_by_hand_is_held_for_the_hold_time():
