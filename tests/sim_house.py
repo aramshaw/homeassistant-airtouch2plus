@@ -1,0 +1,188 @@
+"""A small simulated house for closed-loop room control tests (#74).
+
+A simple model with made-up numbers, not a physics engine. Each minute:
+
+- Each room drifts towards the outside temperature at its own `leak` rate
+  (its heat gain from outside, per minute, which changes as `outside` does).
+- The inverter aircon, in cool mode, cools by an output that rises with the
+  return air minus the set-point, from `min_output` to `max_output` over
+  `span` °C, and is off below the set-point. Return air is the
+  damper-weighted mix of the open rooms plus `return_offset` (it reads warmer
+  than the rooms).
+- Each open zone gets the output in proportion to its damper over the total
+  of the open dampers.
+
+The real runner and logic drive it, through the fake client from
+test_room_control_runner.py, on a fake clock. Commands the runner sends are
+applied to the model and echoed in the next status, as the controller does.
+The aircon only reports whole-degree set-points. No randomness, no real time.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Callable
+
+from airtouch2.protocol.at2plus.enums import AcMode
+from test_room_control_runner import Clock, FakeAircon, FakeClient, FakeGroup, FakeHass, FakeStates
+
+from custom_components.airtouch2plus.room_control import Config, Settings, ZoneSettings
+from custom_components.airtouch2plus.room_control_runner import RoomControlRunner
+
+
+@dataclass
+class Room:
+    """A room on one zone. A room with no target has no sensor mapped: room
+    control leaves its damper alone, and it counts towards the airflow floor."""
+
+    zone_id: int
+    name: str
+    target: float | None
+    temperature: float
+    leak: float = 0.006  # per minute, towards the outside temperature
+    damper: int = 100
+
+    @property
+    def sensor(self) -> str:
+        return f"sensor.sim_{self.name.lower().replace(' ', '_')}_temperature"
+
+
+@dataclass
+class Minute:
+    """What the runner saw at one tick, and what it sent."""
+
+    minute: int
+    temperatures: dict[int, float]  # as the room sensors reported them
+    dampers: dict[int, int]  # as the zone statuses reported them
+    setpoint: int  # as the aircon status reported it
+    dampers_sent: dict[int, int] = field(default_factory=dict)
+    setpoint_sent: int | None = None
+
+
+class House:
+    """Rooms on one aircon in cool mode, with room control switched on."""
+
+    def __init__(
+        self,
+        rooms: list[Room],
+        setpoint: int = 26,
+        outside: Callable[[int], float] = lambda minute: 36.0,
+        config: Config | None = None,
+        manual_hold: float = 3600.0,
+        return_offset: float = 1.0,
+        min_output: float = 0.06,  # °C per minute, shared between the open rooms
+        max_output: float = 0.76,
+        span: float = 0.5,  # °C of return air over the set-point for full output
+    ) -> None:
+        self.rooms = {room.zone_id: room for room in rooms}
+        self.setpoint = setpoint
+        self.outside = outside
+        self.return_offset = return_offset
+        self.min_output = min_output
+        self.max_output = max_output
+        self.span = span
+        self.minute = 0
+        self.history: list[Minute] = []
+
+        self.clock = Clock()
+        self.client = FakeClient()
+        self.aircon = FakeAircon(self.client, mode=AcMode.COOL, set_point=float(setpoint))
+        self.groups = {
+            room.zone_id: FakeGroup(self.client, room.zone_id, room.name, damp=room.damper)
+            for room in rooms
+        }
+        self.states = FakeStates(self.clock)
+        self._report_sensors()
+        settings = Settings(
+            config=config or Config(),
+            zones={room.zone_id: ZoneSettings(sensor=room.sensor, target=room.target)
+                   for room in rooms if room.target is not None},
+            manual_hold=manual_hold,
+        )
+        self.runner = RoomControlRunner(FakeHass(self.states), self.client, settings, clock=self.clock)
+        self.runner.set_enabled(True)
+        self._seen = {"aircon": 0, **{zone_id: 0 for zone_id in self.groups}}
+
+    # The model
+
+    def return_air(self) -> float:
+        total = sum(room.damper for room in self.rooms.values())
+        mix = sum(room.temperature * room.damper for room in self.rooms.values()) / total
+        return mix + self.return_offset
+
+    def output(self) -> float:
+        error = self.return_air() - self.setpoint
+        if error < 0:
+            return 0.0
+        return self.min_output + (self.max_output - self.min_output) * min(1.0, error / self.span)
+
+    def _physics(self) -> None:
+        output = self.output()
+        outside = self.outside(self.minute)
+        total = sum(room.damper for room in self.rooms.values())
+        for room in self.rooms.values():
+            cooling = output * room.damper / total
+            room.temperature += room.leak * (outside - room.temperature) - cooling
+
+    # The controller
+
+    def _report_status(self) -> None:
+        """A full status with the model's set-point and dampers: the echo of
+        anything sent the minute before."""
+        self.aircon.status = SimpleNamespace(**{**vars(self.aircon.status), "set_point": float(self.setpoint)})
+        for zone_id, group in self.groups.items():
+            group.status = SimpleNamespace(**{**vars(group.status), "damp": self.rooms[zone_id].damper})
+
+    def _report_sensors(self) -> None:
+        for room in self.rooms.values():
+            self.states.set(room.sensor, round(room.temperature, 1))
+
+    def _apply_commands(self, record: Minute) -> None:
+        calls = self.aircon.calls[self._seen["aircon"]:]
+        self._seen["aircon"] = len(self.aircon.calls)
+        for name, args in calls:
+            assert name == "set_setpoint", f"room control sent the aircon {name}"
+            record.setpoint_sent = args[0]
+            self.setpoint = int(round(args[0]))  # whole degrees, as the aircon reports
+        for zone_id, group in self.groups.items():
+            calls = group.calls[self._seen[zone_id]:]
+            self._seen[zone_id] = len(group.calls)
+            for name, args in calls:
+                assert name == "set_damp", f"room control sent zone {zone_id} {name}"
+                record.dampers_sent[zone_id] = args[0]
+                self.rooms[zone_id].damper = args[0]
+
+    # Driving it
+
+    def step(self) -> Minute:
+        """One minute: the house warms or cools, the controller reports, room
+        control ticks, and what it sent is applied."""
+        self._physics()
+        self.minute += 1
+        self.clock.now += 60
+        self._report_status()
+        self._report_sensors()
+        record = Minute(
+            minute=self.minute,
+            temperatures={z: round(r.temperature, 1) for z, r in self.rooms.items()},
+            dampers={z: r.damper for z, r in self.rooms.items()},
+            setpoint=self.setpoint,
+        )
+        self.runner.tick()
+        self._apply_commands(record)
+        self.history.append(record)
+        return record
+
+    def run(self, minutes: int, on_minute: Callable[[House], None] | None = None) -> None:
+        for _ in range(minutes):
+            if on_minute is not None:
+                on_minute(self)
+            self.step()
+
+    # Changes made by hand
+
+    def set_damper_by_hand(self, zone_id: int, damper: int) -> None:
+        self.rooms[zone_id].damper = damper
+
+    def set_setpoint_by_hand(self, setpoint: int) -> None:
+        self.setpoint = setpoint
