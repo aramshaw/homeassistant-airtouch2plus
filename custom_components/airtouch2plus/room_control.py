@@ -336,11 +336,13 @@ def supervise(
         for z in rooms
         if z.damper >= 100 and _demand(mode, z) > config.short_threshold + _EPSILON
     }
-    # A damper the airflow floor holds up counts as near the lowest setting:
-    # the floor, not the room, is why it is open (#75).
-    near_minimum = max(_lowest(config) + config.step, _floor_hold(snapshot, rooms, config))
+    # A damper counts as near the lowest setting as far as the airflow floor
+    # needs it: the floor, not the room, is why it is open (#75).
+    near_minimum = _lowest(config) + config.step
     satisfied = all(
-        _demand(mode, z) <= config.deadband + _EPSILON and z.damper <= near_minimum for z in rooms
+        _demand(mode, z) <= config.deadband + _EPSILON
+        and z.damper <= max(near_minimum, _floor_need(snapshot, z, config))
+        for z in rooms
     )
     satisfied_since = (state.satisfied_since if state.satisfied_since is not None else now) if satisfied else None
     carried = SetpointState(short_since, satisfied_since)
@@ -429,19 +431,13 @@ def _quantise(value: float, config: Config) -> int:
     return int(min(100, max(_lowest(config), stepped)))
 
 
-def _floor_hold(snapshot: Snapshot, rooms: list[Zone], config: Config) -> int:
-    """The damper the airflow floor holds one room at when every other room
-    sits at the lowest setting. Zones that are on but aren't rooms (paused,
-    or not controlled) count at their own dampers, as they do for the floor."""
-    lowest = _lowest(config)
-    room_ids = {z.zone_id for z in rooms}
-    others = (
-        sum(snapshot.other_dampers)
-        + sum(z.damper for z in snapshot.zones if z.on and z.zone_id not in room_ids)
-        + lowest * (len(rooms) - 1)
+def _floor_need(snapshot: Snapshot, zone: Zone, config: Config) -> int:
+    """The damper the airflow floor needs from one zone, given the dampers of
+    every other zone that is on (controlled or not), rounded up to the step."""
+    others = sum(snapshot.other_dampers) + sum(
+        z.damper for z in snapshot.zones if z.on and z.zone_id != zone.zone_id
     )
-    need = config.airflow_floor - others
-    return min(100, max(lowest, ceil(need / config.step) * config.step))
+    return ceil((config.airflow_floor - others) / config.step) * config.step
 
 
 def _apply_airflow_floor(
