@@ -909,6 +909,8 @@ def test_short_spell_then_recovery_returns_to_baseline():
 #    (locks in the move-back rule around F1; passes before the fix)
 # F3 "demands that change slightly tick to tick: the floor keeps raising the same zone" -> unit (tick, an hour)
 # F4 "a zone the floor no longer holds up loses its place: the next raise goes by demand" -> unit (tick)
+# F5 "a damper counts only as far as the floor needs it, given the other zones' real dampers" -> unit (supervise)
+# F6 "a pause keeps the floor's zone" -> unit (tick)
 # The simulated house with only controlled zones open: test_room_control_closed_loop.py.
 
 
@@ -968,10 +970,40 @@ def test_a_damper_the_floor_does_not_need_still_blocks_the_move_back(dampers, ot
     assert moves(out) == []
 
 
-def run_floor(minutes, temperatures, other_dampers=lambda i: (), dampers=None):
+@pytest.mark.parametrize(
+    "dampers",
+    [
+        (70, 70),  # 140: the floor holds neither up
+        (40, 40, 40),  # 120: the floor holds none up
+    ],
+)
+def test_a_damper_the_floor_does_not_hold_up_blocks_the_move_back_in_the_deadband(dampers):
+    # Every room just inside the deadband. No other zone is open, but the
+    # rooms' own dampers already meet the floor: each needs its damper for
+    # itself, so the set-point stays.
+    def zones(n):
+        return [zone(zone_id, damper=damper, temperature=22.2, target=22.0, now=n)
+                for zone_id, damper in enumerate(dampers, 1)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24, other_dampers=())
+    assert moves(out) == []
+
+
+def test_the_floor_hold_counts_a_damper_below_the_lowest_setting():
+    # 20 + 30 + 50 = 100: zone 1 sits below the lowest setting, so the floor
+    # really holds zone 3 at 50.
+    def zones(n):
+        return [cold(1, 20, n), cold(2, LOW, n), cold(3, 50, n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24, other_dampers=())
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+
+
+def run_floor(minutes, temperatures, other_dampers=lambda i: (), dampers=None, stale=lambda i: ()):
     """Tick three zones once a minute, applying each recommendation.
-    `temperatures(i)` gives the zones' temperatures at minute i. Returns the
-    dampers at each minute and the minutes each zone got a change."""
+    `temperatures(i)` gives the zones' temperatures at minute i; zones in
+    `stale(i)` have a stale sensor. Returns the dampers at each minute and the
+    minutes each zone got a change."""
     dampers = dict(dampers or {1: LOW, 2: LOW, 3: LOW})
     state = {}
     history, changes = [], {zone_id: [] for zone_id in dampers}
@@ -979,6 +1011,8 @@ def run_floor(minutes, temperatures, other_dampers=lambda i: (), dampers=None):
         now = i * 60.0
         temps = temperatures(i)
         zones = [cold(zone_id, dampers[zone_id], now, temps[zone_id]) for zone_id in dampers]
+        zones = [replace(z, reported_at=now - CONFIG.stale_after - 1) if z.zone_id in stale(i) else z
+                 for z in zones]
         recs, state = tick(snap(*zones, now=now, other_dampers=other_dampers(i)), state, CONFIG)
         for zone_id, rec in recs.items():
             if rec.damper is not None:
@@ -1020,3 +1054,19 @@ def test_a_zone_the_floor_no_longer_holds_up_loses_its_place():
     assert history[5] == {1: LOW, 2: 40, 3: LOW}
     assert history[29] == {1: LOW, 2: LOW, 3: LOW}
     assert history[-1] == {1: 40, 2: LOW, 3: LOW}
+
+
+def test_a_pause_keeps_the_floor_on_the_same_zone():
+    """The floor holds zone 2 up. Its sensor goes stale for ten minutes, and
+    meanwhile zone 1 becomes the warmer room. When zone 2's sensor comes back
+    the floor still holds zone 2 up, not zone 1."""
+    def temperatures(i):
+        return {1: 20.0, 2: 20.5, 3: 19.5} if i < 10 else {1: 20.5, 2: 20.0, 3: 19.5}
+
+    def stale(i):
+        return (2,) if 10 <= i < 20 else ()
+
+    history, _ = run_floor(30, temperatures, stale=stale)
+
+    assert history[5] == {1: LOW, 2: 40, 3: LOW}
+    assert history[-1] == {1: LOW, 2: 40, 3: LOW}

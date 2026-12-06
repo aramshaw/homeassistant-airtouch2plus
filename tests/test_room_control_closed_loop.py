@@ -107,22 +107,21 @@ def assert_step_rules(house, baseline=BASELINE):
         previous = record
 
 
-def floor_hold(house):
-    """The damper the airflow floor holds one zone at when every other zone
-    sits at the lowest setting (#75). Every zone in these houses is controlled."""
-    lowest = NEAR_MINIMUM - CONFIG.step
-    need = CONFIG.airflow_floor - lowest * (len(house.rooms) - 1)
-    return min(100, max(lowest, -(-need // CONFIG.step) * CONFIG.step))
+def floor_need(record, zone_id):
+    """The damper the airflow floor needs from one zone, given the other
+    zones' dampers in the record (#75). Every zone in these houses is controlled."""
+    others = sum(damper for z, damper in record.dampers.items() if z != zone_id)
+    return -(-(CONFIG.airflow_floor - others) // CONFIG.step) * CONFIG.step
 
 
 def assert_move_back_only_when_satisfied(house):
     """A move back up needs every room satisfied, its damper near the lowest
-    setting or no higher than the airflow floor holds it (#75)."""
-    allowed = max(NEAR_MINIMUM, floor_hold(house))
+    setting or no higher than the airflow floor needs it (#75)."""
     for record in setpoint_moves(house):
         if record.setpoint_sent > record.setpoint:
             assert all(
-                demand(house, record, z) <= CONFIG.deadband + 1e-9 and record.dampers[z] <= allowed
+                demand(house, record, z) <= CONFIG.deadband + 1e-9
+                and record.dampers[z] <= max(NEAR_MINIMUM, floor_need(record, z))
                 for z in house.rooms
             ), f"set-point moved back at minute {record.minute} with a room not satisfied"
 
