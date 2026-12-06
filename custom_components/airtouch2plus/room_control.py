@@ -123,11 +123,13 @@ class Snapshot:
 
 @dataclass(frozen=True)
 class ZoneState:
-    """What a zone carries between ticks. `integral` is None while paused."""
+    """What a zone carries between ticks. `integral` is None while paused.
+    `floor_raised` marks the zone the airflow floor holds up (#75)."""
 
     integral: float | None = None
     last_tick: float | None = None
     last_change: float | None = None
+    floor_raised: bool = False
 
 
 @dataclass(frozen=True)
@@ -283,7 +285,13 @@ def tick(
             proposed[zone.zone_id] = target
 
     if aircon_pause is None:
-        _apply_airflow_floor(proposed, demand, reasons, snapshot.other_dampers, config)
+        held = {z for z in demand if state.get(z, ZoneState()).floor_raised}
+        raised = _apply_airflow_floor(proposed, demand, reasons, snapshot.other_dampers, config, held)
+        # The floor's zone stays its zone until its damper is back at the
+        # lowest setting. A pause leaves the mark as it is.
+        for zone_id in demand:
+            keep = zone_id in raised or (zone_id in held and proposed[zone_id] > _lowest(config))
+            new_state[zone_id] = replace(new_state[zone_id], floor_raised=keep)
 
     recommendations: dict[int, Recommendation] = {}
     for zone in snapshot.zones:
@@ -328,9 +336,13 @@ def supervise(
         for z in rooms
         if z.damper >= 100 and _demand(mode, z) > config.short_threshold + _EPSILON
     }
+    # A damper counts as near the lowest setting as far as the airflow floor
+    # needs it: the floor, not the room, is why it is open (#75).
     near_minimum = _lowest(config) + config.step
     satisfied = all(
-        _demand(mode, z) <= config.deadband + _EPSILON and z.damper <= near_minimum for z in rooms
+        _demand(mode, z) <= config.deadband + _EPSILON
+        and z.damper <= max(near_minimum, _floor_need(snapshot, z, config))
+        for z in rooms
     )
     satisfied_since = (state.satisfied_since if state.satisfied_since is not None else now) if satisfied else None
     carried = SetpointState(short_since, satisfied_since)
@@ -419,26 +431,43 @@ def _quantise(value: float, config: Config) -> int:
     return int(min(100, max(_lowest(config), stepped)))
 
 
+def _floor_need(snapshot: Snapshot, zone: Zone, config: Config) -> int:
+    """The damper the airflow floor needs from one zone, given the dampers of
+    every other zone that is on (controlled or not), rounded up to the step."""
+    others = sum(snapshot.other_dampers) + sum(
+        z.damper for z in snapshot.zones if z.on and z.zone_id != zone.zone_id
+    )
+    return ceil((config.airflow_floor - others) / config.step) * config.step
+
+
 def _apply_airflow_floor(
     proposed: dict[int, int],
     demand: dict[int, float],
     reasons: dict[int, Reason],
     other_dampers: tuple[int, ...],
     config: Config,
-) -> None:
-    """Raise active zones a step at a time, most under-served first, until the
-    total across zones that are on meets the floor. Overrides the rate limit
-    and the deadband: the floor protects the aircon."""
+    held: set[int],
+) -> set[int]:
+    """Raise active zones a step at a time until the total across zones that
+    are on meets the floor. Overrides the rate limit and the deadband: the
+    floor protects the aircon. Returns the zones it raised.
+
+    A zone the floor already holds up (`held`) is raised first, so the floor
+    doesn't swap zones each time demands shift slightly (#75). Otherwise the
+    most under-served zone goes first, the lowest zone id on a tie."""
+    raised: set[int] = set()
     total = sum(proposed.values()) + sum(other_dampers)
     while total < config.airflow_floor:
         candidates = [z for z in demand if proposed[z] < 100]
         if not candidates:
-            return
-        zone_id = max(candidates, key=lambda z: (demand[z], -z))
+            return raised
+        zone_id = max(candidates, key=lambda z: (z in held, demand[z], -z))
         # Next step-grid value above the current setting, never below the
         # zone minimum: a zone can sit below the minimum or off the grid.
         next_step = (proposed[zone_id] // config.step + 1) * config.step
-        raised = min(100, max(_lowest(config), next_step))
-        total += raised - proposed[zone_id]
-        proposed[zone_id] = raised
+        value = min(100, max(_lowest(config), next_step))
+        total += value - proposed[zone_id]
+        proposed[zone_id] = value
         reasons[zone_id] = Reason.AIRFLOW_FLOOR
+        raised.add(zone_id)
+    return raised

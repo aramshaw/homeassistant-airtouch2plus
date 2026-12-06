@@ -13,8 +13,11 @@ AC5 "gate passes" -> the gate itself
 Comfort is checked within 1 °C of each target once settled, not within the
 deadband: the aircon's set-point moves in whole degrees, so when the right
 set-point falls between two, room control moves between them every few hours
-(#76). With only controlled zones open, the airflow floor can hold one damper
-above the near-minimum setting (#75), so each house here has four zones.
+(#76). Most houses here have four zones, so the airflow floor stays out of the
+way. With only three zones open the floor holds one damper above the
+near-minimum setting: the three-zone house covers that (#75).
+
+#75 "with only controlled zones open, the set-point moves back and the floor keeps the same zone" -> closed loop
 """
 import time
 
@@ -36,6 +39,17 @@ def hot_rooms():
         Room(2, "Room B", 23.5, 27.0),
         Room(3, "Room C", 24.0, 27.0),
         Room(4, "Room D", 24.0, 27.0),
+    ]
+
+
+def three_alike_rooms():
+    """Three zones and nothing else open: at the lowest setting they add up
+    to 90, under the airflow floor (#75). The rooms are alike, so their
+    demands are near-ties that change from one minute to the next."""
+    return [
+        Room(1, "Room A", 23.5, 27.0),
+        Room(2, "Room B", 23.5, 27.0),
+        Room(3, "Room C", 23.5, 27.0),
     ]
 
 
@@ -93,12 +107,21 @@ def assert_step_rules(house, baseline=BASELINE):
         previous = record
 
 
+def floor_need(record, zone_id):
+    """The damper the airflow floor needs from one zone, given the other
+    zones' dampers in the record (#75). Every zone in these houses is controlled."""
+    others = sum(damper for z, damper in record.dampers.items() if z != zone_id)
+    return -(-(CONFIG.airflow_floor - others) // CONFIG.step) * CONFIG.step
+
+
 def assert_move_back_only_when_satisfied(house):
-    """A move back up needs every room satisfied, its damper near the lowest setting."""
+    """A move back up needs every room satisfied, its damper near the lowest
+    setting or no higher than the airflow floor needs it (#75)."""
     for record in setpoint_moves(house):
         if record.setpoint_sent > record.setpoint:
             assert all(
-                demand(house, record, z) <= CONFIG.deadband + 1e-9 and record.dampers[z] <= NEAR_MINIMUM
+                demand(house, record, z) <= CONFIG.deadband + 1e-9
+                and record.dampers[z] <= max(NEAR_MINIMUM, floor_need(record, z))
                 for z in house.rooms
             ), f"set-point moved back at minute {record.minute} with a room not satisfied"
 
@@ -190,6 +213,36 @@ def test_when_the_load_drops_the_set_point_returns_to_baseline():
     assert_step_rules(house)
     assert_move_back_only_when_satisfied(house)
     assert_no_hunting(house)
+
+
+def test_with_only_controlled_zones_open_the_set_point_returns_to_baseline():
+    """#75: three zones and nothing else open. Once the load drops, the rooms
+    are satisfied with every damper at the lowest setting but one, which the
+    airflow floor holds up. The set-point still returns to the baseline, and
+    the floor keeps holding up the same zone instead of swapping zones."""
+    evening = 4 * HOUR
+    house = run_house(three_alike_rooms(), 10 * HOUR, outside=lambda minute: 36.0 if minute < evening else 20.0)
+
+    assert min(r.setpoint for r in house.history) < BASELINE
+    assert house.history[-1].setpoint == BASELINE
+    assert_vents_first(house)
+    assert_step_rules(house)
+    assert_move_back_only_when_satisfied(house)
+    assert_no_hunting(house)
+
+    # The evening: whenever every zone is at the lowest setting but one, the
+    # floor holds up that one, and it is always the same zone.
+    lowest = NEAR_MINIMUM - CONFIG.step
+    held = []
+    for record in house.history[evening:]:
+        raised = [z for z, damper in record.dampers.items() if damper > lowest]
+        if len(raised) == 1:
+            held.append(raised[0])
+    assert held, "the floor never held a zone up"
+    assert len(set(held)) == 1, f"the floor moved between zones {sorted(set(held))}"
+    for zone_id in house.rooms:
+        late = sum(zone_id in r.dampers_sent for r in house.history[-4 * HOUR:])
+        assert late <= 2, f"zone {zone_id}: {late} damper commands in the last four hours"
 
 
 def test_a_damper_changed_by_hand_is_held_for_the_hold_time():

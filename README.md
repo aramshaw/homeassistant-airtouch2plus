@@ -70,7 +70,7 @@ Change a target from the `<zone> target temperature` number, a dashboard, an aut
 - The starting point is the aircon's set-point when you turn the switch on. It is kept across a restart, unless the set-point was changed while Home Assistant was down (a set-point room control sent that lands meanwhile doesn't count).
 - A room is short when its damper is fully open and it is still more than 0.5 °C too warm (cooling) or too cool (heating). Once a room has been short for 10 minutes, room control moves the set-point 1 °C: down when cooling, up when heating. The next move waits another 10 minutes.
 - It never moves further from the starting point than the "furthest the set-point may move" setting (3 °C by default).
-- Once every room has been at its target, with its damper near the lowest setting, for 20 minutes, it moves back towards the starting point.
+- Once every room has been at its target, with its damper near the lowest setting, for 20 minutes, it moves back towards the starting point. A damper also counts as near the lowest setting if the airflow floor (see [Limits](#limits)) needs it that high, given the dampers of the other zones that are on.
 - The aircon occasionally ignores a command. If its status doesn't show the new set-point, room control sends it again a minute later, up to 3 times in all, then logs one warning and stops sending it. Its next move, when the wait is up, is one step from the set-point the aircon shows.
 - If you change the set-point yourself while the switch is on, that becomes the new starting point, and room control leaves the set-point alone for the "manual change wins for" time (an hour by default). A change to the set-point room control sent within 5 minutes of its last send counts as its own: the controller's status can't tell the two apart. After the connection drops, the 5 minutes start again from the first status the controller sends once it's back, so a set-point sent just before the connection dropped is still room control's own.
 - Turning the aircon off doesn't put the set-point back: while the aircon is off, room control leaves it as it is. The aircon starts at room control's set-point next time, and room control moves it back towards the starting point as above, once every room is satisfied. Turning the switch off does put it back, aircon on or off.
@@ -81,7 +81,7 @@ Change a target from the `<zone> target temperature` number, a dashboard, an aut
 
 - One set-point and one mode serve the whole house. If one room needs heating and another cooling, room control can't satisfy both. It works within the aircon's current mode.
 - It works in cool and heat, and in auto once the aircon has picked cooling or heating. In dry, fan, or auto before it picks, it pauses.
-- It never suggests a damper below the lowest damper setting (30% by default). If the zones that are on add up to less than 100% between them, it opens the controlled zones further, to protect the aircon. This doesn't wait for the minimum time between damper changes, so a zone can change again within a minute.
+- It never suggests a damper below the lowest damper setting (30% by default). If the zones that are on add up to less than 100% between them, it opens the controlled zones further, to protect the aircon. It keeps opening the zone it already holds open, rather than switching zones as the rooms change. This doesn't wait for the minimum time between damper changes, so a zone can change again within a minute.
 - The suggestions and status cover the first aircon the controller reports.
 
 ### Paused

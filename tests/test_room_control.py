@@ -474,7 +474,7 @@ LOW = rc._lowest(CONFIG)
 
 
 def supervise_for(zones_at, *, seconds, setpoint, baseline, aircon=COOL_ON, state=None, start=0.0,
-                  apply=False, interval=60.0, config=CONFIG):
+                  apply=False, interval=60.0, config=CONFIG, other_dampers=(100,)):
     """Tick the supervisor every `interval` seconds. `zones_at(now)` gives the zones.
     With `apply`, a recommended set-point becomes the next tick's set-point.
     Returns (list of (now, recommendation), final state, final set-point)."""
@@ -483,7 +483,7 @@ def supervise_for(zones_at, *, seconds, setpoint, baseline, aircon=COOL_ON, stat
     n = int(seconds // interval)
     for i in range(n + 1):
         now = start + i * interval
-        snapshot = Snapshot(now=now, aircon=aircon, zones=tuple(zones_at(now)), other_dampers=(100,))
+        snapshot = Snapshot(now=now, aircon=aircon, zones=tuple(zones_at(now)), other_dampers=other_dampers)
         rec, state = supervise(snapshot, setpoint, baseline, state, config)
         out.append((now, rec))
         if apply and rec.setpoint is not None:
@@ -900,3 +900,196 @@ def test_short_spell_then_recovery_returns_to_baseline():
     )
     assert min(s for _, s in moves(out)) == 22
     assert final == 24
+
+
+# Issue #75: the airflow floor with only controlled zones open.
+#
+# F1 "satisfied rooms, the floor holding one damper up: the set-point moves back" -> unit (supervise)
+# F2 "a damper higher than the floor needs, or one the floor doesn't need, still blocks the move back" -> unit
+#    (locks in the move-back rule around F1; passes before the fix)
+# F3 "demands that change slightly tick to tick: the floor keeps raising the same zone" -> unit (tick, an hour)
+# F4 "a zone the floor no longer holds up loses its place: the next raise goes by demand" -> unit (tick)
+# F5 "a damper counts only as far as the floor needs it, given the other zones' real dampers" -> unit (supervise;
+#    also zones that are off don't count, and the need sits exactly on the step the floor raises to)
+# F6 "a pause keeps the floor's zone" -> unit (tick)
+# The simulated house with only controlled zones open: test_room_control_closed_loop.py.
+
+
+def cold(zone_id, damper, now, temperature=20.0):
+    """Cool mode, well below its target: satisfied, and its controller wants the lowest damper."""
+    return zone(zone_id, damper=damper, temperature=temperature, target=22.0, now=now)
+
+
+@pytest.mark.parametrize(
+    "dampers",
+    [
+        (LOW, LOW, LOW + 2 * CONFIG.step),  # 30 + 30 + 40 = 100: the floor holds zone 3 at 40
+        (LOW, 70),  # two zones: the floor holds zone 2 at 70
+    ],
+)
+def test_a_damper_the_floor_holds_up_counts_as_near_minimum(dampers):
+    def zones(n):
+        return [cold(zone_id, damper, n) for zone_id, damper in enumerate(dampers, 1)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24, other_dampers=())
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+    assert out[-1][1].reason is Reason.SATISFIED
+
+
+@pytest.mark.parametrize(
+    "stale_damper, expected",
+    [
+        (LOW, [(SATISFIED_TIME, 23)]),  # 30 + 30 + 40 = 100: the floor needs zone 3 at 40
+        (100, []),  # 100 + 30 + 40: the floor needs nothing, so zone 3 at 40 blocks
+    ],
+)
+def test_a_zone_that_is_on_but_paused_counts_towards_the_floor_hold(stale_damper, expected):
+    # Zone 1's sensor is stale: it isn't a room here, but its damper is on and
+    # counts towards the floor, as it does when the floor raises a zone.
+    def zones(n):
+        stale = zone(1, damper=stale_damper, temperature=22.0, target=22.0,
+                     reported_at=n - CONFIG.stale_after - 1, now=n)
+        return [stale, cold(2, LOW, n), cold(3, LOW + 2 * CONFIG.step, n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24, other_dampers=())
+    assert moves(out)[:1] == expected
+
+
+@pytest.mark.parametrize(
+    "dampers, other_dampers",
+    [
+        ((LOW, LOW, 60), ()),  # the floor needs zone 3 at 40, not 60
+        ((LOW, LOW, LOW + 3 * CONFIG.step), ()),  # 45: one step past what the floor needs
+        ((LOW, LOW, LOW + 2 * CONFIG.step), (50,)),  # another zone is open: the floor needs nothing
+    ],
+)
+def test_a_damper_the_floor_does_not_need_still_blocks_the_move_back(dampers, other_dampers):
+    def zones(n):
+        return [cold(zone_id, damper, n) for zone_id, damper in enumerate(dampers, 1)]
+
+    out, _, _ = supervise_for(
+        zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24, other_dampers=other_dampers)
+    assert moves(out) == []
+
+
+@pytest.mark.parametrize(
+    "dampers",
+    [
+        (70, 70),  # 140: the floor holds neither up
+        (40, 40, 40),  # 120: the floor holds none up
+    ],
+)
+def test_a_damper_the_floor_does_not_hold_up_blocks_the_move_back_in_the_deadband(dampers):
+    # Every room just inside the deadband. No other zone is open, but the
+    # rooms' own dampers already meet the floor: each needs its damper for
+    # itself, so the set-point stays.
+    def zones(n):
+        return [zone(zone_id, damper=damper, temperature=22.2, target=22.0, now=n)
+                for zone_id, damper in enumerate(dampers, 1)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=22, baseline=24, other_dampers=())
+    assert moves(out) == []
+
+
+def test_the_floor_hold_counts_a_damper_below_the_lowest_setting():
+    # 20 + 30 + 50 = 100: zone 1 sits below the lowest setting, so the floor
+    # really holds zone 3 at 50.
+    def zones(n):
+        return [cold(1, 20, n), cold(2, LOW, n), cold(3, 50, n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24, other_dampers=())
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+
+
+def test_a_controlled_zone_that_is_off_does_not_count_towards_the_floor_need():
+    # 30 + 30 + 40 = 100: the floor holds zone 3 at 40. Zone 4 is off, so its
+    # reported damper of 100 gives no air and doesn't count.
+    def zones(n):
+        return [cold(1, LOW, n), cold(2, LOW, n), cold(3, LOW + 2 * CONFIG.step, n),
+                zone(4, on=False, damper=100, temperature=22.0, target=22.0, now=n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24, other_dampers=())
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+
+
+def test_the_floor_need_rounds_up_to_the_step():
+    # 100 - 30 - 33 = 37, rounded up to 40: the floor's own raise from 30
+    # lands on 40, so zone 2 at 40 is what the floor needs.
+    def zones(n):
+        return [cold(1, LOW, n), cold(2, LOW + 2 * CONFIG.step, n)]
+
+    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=22, baseline=24, other_dampers=(33,))
+    assert moves(out) == [(SATISFIED_TIME, 23)]
+
+
+def run_floor(minutes, temperatures, other_dampers=lambda i: (), dampers=None, stale=lambda i: ()):
+    """Tick three zones once a minute, applying each recommendation.
+    `temperatures(i)` gives the zones' temperatures at minute i; zones in
+    `stale(i)` have a stale sensor. Returns the dampers at each minute and the
+    minutes each zone got a change."""
+    dampers = dict(dampers or {1: LOW, 2: LOW, 3: LOW})
+    state = {}
+    history, changes = [], {zone_id: [] for zone_id in dampers}
+    for i in range(minutes):
+        now = i * 60.0
+        temps = temperatures(i)
+        zones = [cold(zone_id, dampers[zone_id], now, temps[zone_id]) for zone_id in dampers]
+        zones = [replace(z, reported_at=now - CONFIG.stale_after - 1) if z.zone_id in stale(i) else z
+                 for z in zones]
+        recs, state = tick(snap(*zones, now=now, other_dampers=other_dampers(i)), state, CONFIG)
+        for zone_id, rec in recs.items():
+            if rec.damper is not None:
+                dampers[zone_id] = rec.damper
+                changes[zone_id].append(i)
+        assert sum(dampers.values()) + sum(other_dampers(i)) >= CONFIG.airflow_floor
+        history.append(dict(dampers))
+    return history, changes
+
+
+def wobbling(i):
+    """Zones 1 and 2 take turns being the slightly warmer one, every minute."""
+    wobble = 0.05 if i % 2 else 0.0
+    return {1: 20.0 + wobble, 2: 20.05 - wobble, 3: 19.5}
+
+
+def test_the_airflow_floor_keeps_raising_the_same_zone():
+    history, changes = run_floor(60, wobbling)
+
+    raised = [{z for z, d in dampers.items() if d > LOW} for dampers in history]
+    assert all(len(r) == 1 for r in raised)
+    assert all(r == raised[0] for r in raised), "the floor moved to another zone"
+    # One raise at the first tick, then nothing: well inside the rate limit.
+    assert sum(len(c) for c in changes.values()) == 1
+
+
+def test_a_zone_the_floor_no_longer_holds_up_loses_its_place():
+    """Zone 2 is warmer, so the floor raises it. Another zone opens and the
+    floor isn't needed: zone 2 closes to the lowest. When the other zone
+    closes, zone 1 is warmer: the floor raises zone 1, not zone 2."""
+    def temperatures(i):
+        return {1: 20.0, 2: 20.5, 3: 19.5} if i < 30 else {1: 20.5, 2: 20.0, 3: 19.5}
+
+    def other_dampers(i):
+        return (100,) if 10 <= i < 30 else ()
+
+    history, _ = run_floor(40, temperatures, other_dampers)
+
+    assert history[5] == {1: LOW, 2: 40, 3: LOW}
+    assert history[29] == {1: LOW, 2: LOW, 3: LOW}
+    assert history[-1] == {1: 40, 2: LOW, 3: LOW}
+
+
+def test_a_pause_keeps_the_floor_on_the_same_zone():
+    """The floor holds zone 2 up. Its sensor goes stale for ten minutes, and
+    meanwhile zone 1 becomes the warmer room. When zone 2's sensor comes back
+    the floor still holds zone 2 up, not zone 1."""
+    def temperatures(i):
+        return {1: 20.0, 2: 20.5, 3: 19.5} if i < 10 else {1: 20.5, 2: 20.0, 3: 19.5}
+
+    def stale(i):
+        return (2,) if 10 <= i < 20 else ()
+
+    history, _ = run_floor(30, temperatures, stale=stale)
+
+    assert history[5] == {1: LOW, 2: 40, 3: LOW}
+    assert history[-1] == {1: LOW, 2: 40, 3: LOW}
