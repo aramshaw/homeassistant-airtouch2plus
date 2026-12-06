@@ -12,7 +12,9 @@ AC5 "gate passes" -> the gate itself
 
 Comfort is checked within 1 °C of each target once settled, not within the
 deadband: the aircon's set-point moves in whole degrees, so when the right
-set-point falls between two, room control moves between them every few hours.
+set-point falls between two, room control moves between them every few hours
+(#76). With only controlled zones open, the airflow floor can hold one damper
+above the near-minimum setting (#75), so each house here has four zones.
 """
 import time
 
