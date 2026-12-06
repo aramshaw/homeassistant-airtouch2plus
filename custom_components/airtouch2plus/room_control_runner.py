@@ -237,6 +237,22 @@ class RoomControlRunner:
             reported = {setpoint, sent} if _valid_setpoint(sent) else {setpoint}
             self._restored = (baseline, reported)
 
+    def restore_pending(self, restore_to, setpoint, sent=None) -> None:
+        """With the switch restored to off: the baseline still waiting to go
+        back when Home Assistant stopped (see `_send_restore`). It waits
+        again, unless the aircon reports neither the saved set-point nor the
+        one room control sent: then someone changed it meanwhile, and
+        nothing goes back."""
+        if all(_valid_setpoint(v) for v in (restore_to, setpoint)):
+            reported = {setpoint, sent} if _valid_setpoint(sent) else {setpoint}
+            if self._current_setpoint() in reported:
+                self._restore_to = restore_to
+
+    @property
+    def pending_restore(self) -> int | None:
+        """The baseline waiting to go back after switching off."""
+        return self._restore_to
+
     @property
     def last_setpoint(self) -> int | None:
         """The aircon's set-point at the last tick."""

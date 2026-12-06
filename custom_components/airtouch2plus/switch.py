@@ -33,7 +33,8 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
     The baseline, the aircon's set-point and any set-point room control sent
     and hadn't seen echoed are saved with the switch's state, so after a
     restart the baseline is the user's set-point, not one room control had
-    moved to."""
+    moved to. So is a baseline still waiting to go back after switching off:
+    it still goes back after a restart."""
 
     _attr_should_poll = False
     _attr_has_entity_name = True
@@ -66,15 +67,21 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
             "baseline": self._runner.baseline,
             "setpoint": self._runner.last_setpoint,
             "sent": self._runner.sent_setpoint,
+            "restore": self._runner.pending_restore,
         })
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         enabled = last is not None and last.state == STATE_ON
-        if enabled:
+        if last is not None:
             extra = await self.async_get_last_extra_data()
             if extra is not None:
                 saved = extra.as_dict()
-                self._runner.restore(saved.get("baseline"), saved.get("setpoint"), saved.get("sent"))
+                if enabled:
+                    self._runner.restore(
+                        saved.get("baseline"), saved.get("setpoint"), saved.get("sent"))
+                else:
+                    self._runner.restore_pending(
+                        saved.get("restore"), saved.get("setpoint"), saved.get("sent"))
         self._runner.set_enabled(enabled)
