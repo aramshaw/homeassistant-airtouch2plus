@@ -4,6 +4,9 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Changed
+- **Every room control tuning field on the Configure screen now has help text, and the docs are reorganised** (#84). Before, only one of the 16 tuning fields explained itself, and the room control rules were split between the README and the reference, partly written twice. Now each field says in a sentence or two what it does and when to change it, and the tuning page links to the room control guide. The README is a shorter front page, and the guide holds the full room control detail once, with a "when to change it" column for every setting.
+
 ## [0.6.4] - 2026-12-06
 
 ### Added
