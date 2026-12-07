@@ -45,6 +45,7 @@ from .room_control import (
     Zone,
     ZoneState,
     _aircon_pause,
+    sensor_stale,
     supervise,
     tick,
 )
@@ -136,6 +137,9 @@ class RoomControlRunner:
         self.enabled = False
         self.baseline: int | None = None
         self.zones: dict[int, ZoneAdvice] = {}
+        # Each controlled zone's room temperature minus its target, in °C to
+        # 0.1 (#86). A zone whose room sensor can't be used isn't in it.
+        self.off_target: dict[int, float] = {}
         self.setpoint: SetpointAdvice | None = None
         self.status = OFF
         self.reason: Reason | None = None
@@ -343,8 +347,20 @@ class RoomControlRunner:
         }
         self.setpoint = self._supervise(snapshot, controlling)
         self.status, self.reason = self._status(snapshot)
+        self.off_target = self._off_target(now)
         for listener in list(self._listeners):
             listener()
+
+    def _off_target(self, now: float) -> dict[int, float]:
+        """Room minus target for each controlled zone, in any mode, whatever
+        room control is doing: only a room sensor it can't use leaves a zone
+        out. `+ 0.0` shows a reading just under the target as 0.0, not -0.0."""
+        off_target = {}
+        for zone_id, zone in self.settings.controlled_zones.items():
+            temperature, reported_at = self._room(zone.sensor)
+            if not sensor_stale(temperature, reported_at, now, self.settings.config):
+                off_target[zone_id] = round(temperature - zone.target, 1) + 0.0
+        return off_target
 
     def _held_zones(self, now: float) -> set[int]:
         """Watch each controlled zone's damper. A change the runner didn't

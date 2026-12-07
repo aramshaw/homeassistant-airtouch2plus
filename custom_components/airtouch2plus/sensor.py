@@ -39,14 +39,16 @@ async def async_setup_entry(
     # Room control's advisory sensors (#23). A sensor change in the options
     # reloads the entry, so the controlled zones are fixed here.
     runner: RoomControlRunner = config_entry.runtime_data
+    zones = [
+        client.groups_by_id[zone_id]
+        for zone_id in runner.settings.controlled_zones
+        if zone_id in client.groups_by_id
+    ]
     async_add_entities([
         RoomControlSuggestedSetpoint(runner),
         RoomControlStatus(runner),
-        *(
-            RoomControlSuggestedDamper(runner, client.groups_by_id[zone_id])
-            for zone_id in runner.settings.controlled_zones
-            if zone_id in client.groups_by_id
-        ),
+        *(RoomControlSuggestedDamper(runner, group) for group in zones),
+        *(RoomControlOffTarget(runner, group) for group in zones),
     ])
     added: set[int] = set()
 
@@ -191,6 +193,35 @@ class RoomControlSuggestedDamper(_RoomControlSensor):
     def extra_state_attributes(self) -> dict | None:
         advice = self._runner.zones.get(self._zone_id)
         return None if advice is None else _zone_attributes(advice)
+
+
+class RoomControlOffTarget(_RoomControlSensor):
+    """How far a zone's room is from its target (#86): room temperature
+    minus target, in °C. Positive is warmer than the target, in any mode.
+    No temperature device class: Home Assistant would convert a difference
+    as if it were a temperature (1 °C would show as 33.8 °F)."""
+
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:thermometer-lines"
+
+    def __init__(self, runner: RoomControlRunner, group) -> None:
+        super().__init__(runner)
+        self._group = group
+        self._zone_id = group.status.id
+        self._attr_unique_id = f"at2plus_group_{self._zone_id}_room_control_off_target"
+
+    @property
+    def name(self) -> str:
+        return f"{zone_name(self._group)} off target"
+
+    @property
+    def available(self) -> bool:
+        return self._zone_id in self._runner.off_target
+
+    @property
+    def native_value(self) -> float | None:
+        return self._runner.off_target.get(self._zone_id)
 
 
 class RoomControlSuggestedSetpoint(_RoomControlSensor):

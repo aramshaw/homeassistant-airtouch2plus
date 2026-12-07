@@ -55,6 +55,7 @@ In Home Assistant's entity lists, `TCP connection`, `TCP connection uptime`, `Ro
 | Room control | `Suggested set-point` | sensor | The aircon set-point room control suggests, or the current one when it suggests no change. While the status reads `active`, room control sends it. |
 | Room control | `<zone> suggested damper` | sensor | The damper room control suggests for the zone, or the current one when it suggests no change. While the status reads `active`, room control sends it. Only for zones with a room sensor. |
 | Room control | `<zone> target temperature` | number | The zone's target, 16-30 °C in 0.5 °C steps. Only for zones with a room sensor. |
+| Room control | `<zone> off target` | sensor | The room temperature minus the zone's target, in °C to 0.1: positive is warmer than the target, negative cooler, in any mode. Always in °C, as it is a difference. Updates with the suggestions, switch on or off. Unavailable while the room sensor is [stale](docs/room-control.md#how-it-works). Only for zones with a room sensor. |
 
 The climate entity offers the modes and fan speeds the aircon reports. The aircon has one set-point and one mode for the whole house.
 

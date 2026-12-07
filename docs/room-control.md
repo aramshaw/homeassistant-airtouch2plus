@@ -74,6 +74,8 @@ While any room is within the short threshold of its target, the set-point doesn'
 
 The second page of **Configure**. Each field there shows a short version of what it does. Times are in seconds unless marked otherwise. The rule each setting feeds is in the linked section.
 
+To see what a change does, put the `<zone> off target` sensors ([README](../README.md#what-you-get)) on one history graph. Each room is a line around zero. Cooling wants it at or below zero, heating at or above. A line that swings back and forth across zero points to dampers swinging. A line that stays well off zero is a room not reaching its target.
+
 | Setting | Default | What it does | When to change it |
 |---|---|---|---|
 | Cooling proportional gain (damper % per °C) | 10 | How far the damper moves per degree a room is off target, when cooling. | Dampers swing back and forth: lower it. Rooms are slow to come back to target: raise it. |
