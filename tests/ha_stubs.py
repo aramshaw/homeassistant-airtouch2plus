@@ -66,6 +66,10 @@ class SensorDeviceClass(enum.StrEnum):
     TEMPERATURE = "temperature"
 
 
+class BinarySensorDeviceClass(enum.StrEnum):
+    CONNECTIVITY = "connectivity"
+
+
 class SensorStateClass(enum.StrEnum):
     MEASUREMENT = "measurement"
 
@@ -225,6 +229,9 @@ def install() -> None:
 
     _module("homeassistant")
     _module("homeassistant.components")
+    _module("homeassistant.components.binary_sensor",
+            BinarySensorEntity=type("BinarySensorEntity", (_Entity,), {}),
+            BinarySensorDeviceClass=BinarySensorDeviceClass)
     _module("homeassistant.components.climate", ClimateEntity=type("ClimateEntity", (_Entity,), {}),
             ClimateEntityFeature=ClimateEntityFeature, HVACMode=HVACMode,
             FAN_AUTO="auto", FAN_DIFFUSE="diffuse", FAN_LOW="low", FAN_MEDIUM="medium",
@@ -235,7 +242,8 @@ def install() -> None:
             NumberMode=NumberMode)
     _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (_Entity,), {}),
             SensorDeviceClass=SensorDeviceClass, SensorStateClass=SensorStateClass)
-    _module("homeassistant.components.switch", SwitchEntity=type("SwitchEntity", (_Entity,), {}))
+    _module("homeassistant.components.select", SelectEntity=type("SelectEntity", (_Entity,), {}))
+    _module("homeassistant.components.switch",SwitchEntity=type("SwitchEntity", (_Entity,), {}))
     _module("homeassistant.config_entries", ConfigEntry=object, ConfigFlow=ConfigFlow,
             OptionsFlow=OptionsFlow)
     _module("homeassistant.const", ATTR_TEMPERATURE="temperature", CONF_HOST="host", PERCENTAGE="%",
