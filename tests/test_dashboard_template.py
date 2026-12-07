@@ -50,13 +50,20 @@ def slugify(text: str) -> str:
 
 
 def entity_id(domain: str, entity, device_name: str) -> str:
-    """The entity ID Home Assistant generates on first registration. With
-    has_entity_name the device name goes in front; without it, the entity's
-    name is used on its own."""
+    """The entity ID Home Assistant generates when it first registers an
+    entity on a device with no area. Since Home Assistant 2026.4 (core PR
+    #162763, entity_registry._async_get_full_entity_name) the device name
+    goes in front of every entity's name, with or without has_entity_name.
+    Without has_entity_name, a name that already starts with the device name
+    has it stripped first, so the climate entity "AC Aircon" stays
+    climate.ac_aircon. Installs from before 2026.4 keep their older IDs."""
     name = entity.name
-    if getattr(entity, "has_entity_name", False):
-        name = f"{device_name} {name}"
-    return f"{domain}.{slugify(name)}"
+    if not getattr(entity, "has_entity_name", False):
+        if slugify(name) == slugify(device_name):
+            name = ""
+        elif name.lower().startswith(f"{device_name.lower()} "):
+            name = name[len(device_name) + 1:]
+    return f"{domain}.{slugify(f'{device_name} {name}')}"
 
 
 def make_world():
@@ -192,10 +199,10 @@ def test_attributes_the_template_reads_are_ones_the_entities_have():
         eid: set(entity.extra_state_attributes or {})
         for eid, entity in ids.items() if hasattr(type(entity), "extra_state_attributes")
     }
-    # Each zone in the status sensor's zones attribute carries what the
-    # zone's suggested damper sensor does.
-    zone_keys = attributes[next(eid for eid, entity in ids.items()
-                                if entity.name == "Zone 1 suggested damper")]
+    # The keys of each zone in the status sensor's zones attribute, which the
+    # markdown card's zone table reads.
+    status = next(entity for entity in ids.values() if entity.name == "Room control status")
+    zone_keys = {key for zone in status.extra_state_attributes["zones"].values() for key in zone}
     wanted = []
     for card in cards(load_template()):
         for item in [card, *card.get("badges", [])]:

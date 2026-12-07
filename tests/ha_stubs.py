@@ -243,7 +243,7 @@ def install() -> None:
     _module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (_Entity,), {}),
             SensorDeviceClass=SensorDeviceClass, SensorStateClass=SensorStateClass)
     _module("homeassistant.components.select", SelectEntity=type("SelectEntity", (_Entity,), {}))
-    _module("homeassistant.components.switch",SwitchEntity=type("SwitchEntity", (_Entity,), {}))
+    _module("homeassistant.components.switch", SwitchEntity=type("SwitchEntity", (_Entity,), {}))
     _module("homeassistant.config_entries", ConfigEntry=object, ConfigFlow=ConfigFlow,
             OptionsFlow=OptionsFlow)
     _module("homeassistant.const", ATTR_TEMPERATURE="temperature", CONF_HOST="host", PERCENTAGE="%",
