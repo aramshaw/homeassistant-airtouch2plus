@@ -44,6 +44,16 @@ Coordinator: after a restart the baseline is the saved one, not room control's o
 Verify: a resend starts the 5-minute echo wait again -> unit
 Verify: the echo wait doesn't run while disconnected or waiting for a fresh status -> unit
 Coordinator: a restore still waiting when Home Assistant stops goes after the restart -> unit
+
+Issue #86: a <zone> off target sensor for each controlled zone.
+AC1 "each zone with a room sensor has one, zones without don't" -> unit (sensor platform setup)
+AC2 "room minus target, to 0.1 °C, follows changes to either" -> unit (fake states, update_settings, timer and sensor events)
+AC3 "unavailable while the room sensor is unavailable, unknown, not a number or stale; recovers" -> unit
+AC4 "unit °C, state_class measurement, no device class" -> unit (entity through the stubs)
+AC5 "clearing the sensor removes it, mapping again brings it back with the same ID"
+    -> unit (test_room_control_followups.py, setup registry clean-up) + the same unique ID from setup here
+AC6 "no existing unique ID changes" -> existing entity tests
+AC7 "README, room control guide, CHANGELOG; gate passes" -> no test (docs) + the gate itself
 """
 import asyncio
 import logging
@@ -826,6 +836,7 @@ def test_sensor_setup_adds_a_suggested_damper_for_controlled_zones_only(tracker)
         "at2plus_ac_0_room_control_setpoint",
         "at2plus_ac_0_room_control_status",
         "at2plus_group_1_room_control_damper",
+        "at2plus_group_1_room_control_off_target",
     ]
 
 
@@ -2004,3 +2015,178 @@ def test_a_change_to_the_value_of_a_failed_send_counts_as_manual(tracker):
 
     assert sys.runner.baseline == 23
     assert sys.runner.setpoint.reason.value == "manual_hold"
+
+
+# Issue #86: the off target sensor
+
+
+def off_target(sys):
+    return sensor_platform.RoomControlOffTarget(sys.runner, sys.client.groups_by_id[1])
+
+
+def test_the_off_target_sensor_identity_and_unit(tracker):
+    sensor = off_target(make_system())
+
+    assert (sensor.unique_id, sensor.name) == (
+        "at2plus_group_1_room_control_off_target", "Room A off target")
+    assert sensor.native_unit_of_measurement == "°C"
+    assert sensor.state_class == "measurement"
+    # A temperature device class would have Home Assistant convert the
+    # difference as if it were a temperature: 1 °C would show as 33.8 °F.
+    assert getattr(sensor, "device_class", None) is None
+    assert sensor.device_info == AIRCON_DEVICE
+
+
+@pytest.mark.parametrize("room, target, expected", [
+    (23.7, 22.0, 1.7),   # warmer than target: positive
+    (20.8, 22.0, -1.2),  # cooler than target: negative
+    (22.26, 22.0, 0.3),  # rounded to 0.1 °C
+    (22.0, 22.0, 0.0),
+])
+def test_off_target_is_room_temperature_minus_target(tracker, room, target, expected):
+    sys = make_system(zones={1: ZoneSettings(sensor=ROOM_A, target=target)})
+    sys.states.set(ROOM_A, room)
+    sensor = off_target(sys)
+
+    sys.runner.tick()
+
+    assert sensor.available is True
+    assert sensor.native_value == expected
+
+
+def test_off_target_just_under_the_target_reads_zero_not_minus_zero(tracker):
+    sys = make_system()
+    sys.states.set(ROOM_A, 21.96)
+    sensor = off_target(sys)
+
+    sys.runner.tick()
+
+    assert str(sensor.native_value) == "0.0"
+
+
+def test_off_target_keeps_its_sign_when_heating(tracker):
+    sys = make_system(mode=AcMode.HEAT)
+    sys.states.set(ROOM_A, 23.0)
+    sensor = off_target(sys)
+
+    sys.runner.tick()
+
+    assert sensor.native_value == 1.0
+
+
+def test_off_target_follows_a_room_sensor_change(tracker):
+    sys = make_system()
+    sys.runner.start()
+    sensor = off_target(sys)
+    writes = added(sensor)
+
+    sys.clock.now += 5
+    sys.states.set(ROOM_A, 24.5)
+    tracker.fire_state(ROOM_A)
+
+    assert writes == [2.5]
+
+
+def test_off_target_follows_the_timer(tracker):
+    sys = make_system()
+    sys.runner.start()
+    sensor = off_target(sys)
+    writes = added(sensor)
+
+    sys.clock.now += 60
+    sys.states.set(ROOM_A, 21.0)  # no state event: only the timer sees it
+    tracker.fire_timer()
+
+    assert writes == [-1.0]
+
+
+def test_off_target_follows_a_target_change(tracker):
+    sys = make_system()
+    sys.states.set(ROOM_A, 23.0)
+    sensor = off_target(sys)
+    sys.runner.tick()
+    assert sensor.native_value == 1.0
+
+    sys.runner.update_settings(Settings(zones={1: ZoneSettings(sensor=ROOM_A, target=24.5)}))
+
+    assert sensor.native_value == -1.5
+
+
+@pytest.mark.parametrize("pause", ["switch on", "aircon off", "zone off", "unserved mode", "disconnected"])
+def test_off_target_shows_whatever_room_control_is_doing(tracker, pause):
+    """Only the room sensor makes it unavailable: the switch, the aircon
+    and the zone being off or paused don't."""
+    sys = make_system(mode=AcMode.DRY if pause == "unserved mode" else AcMode.COOL,
+                      power=AcPower.OFF if pause == "aircon off" else AcPower.ON)
+    if pause == "switch on":
+        sys.runner.set_enabled(True)
+    if pause == "zone off":
+        sys.client.groups_by_id[1].status.power = GroupPower.OFF
+    if pause == "disconnected":
+        sys.client.connected = False
+    sys.states.set(ROOM_A, 23.0)
+    sensor = off_target(sys)
+
+    sys.runner.tick()
+
+    assert (sensor.available, sensor.native_value) == (True, 1.0)
+
+
+def test_off_target_shows_during_a_manual_hold(tracker):
+    sys = make_active()
+    sys.runner.tick()
+    set_damper(sys, 1, 70)  # changed on the console: the zone is held
+    sys.states.set(ROOM_A, 23.0)
+    sensor = off_target(sys)
+
+    sys.runner.tick()
+
+    assert sys.runner.zones[1].reason.value == "manual_hold"
+    assert (sensor.available, sensor.native_value) == (True, 1.0)
+
+
+@pytest.mark.parametrize("value, age", [
+    ("unavailable", 0.0), ("unknown", 0.0), ("nan", 0.0), ("not a number", 0.0),
+    (23.0, 7 * 3600),  # stale: older than the default 6 hours
+])
+def test_off_target_is_unavailable_while_the_room_sensor_is_not_usable(tracker, value, age):
+    sys = make_system()
+    sys.states.set(ROOM_A, value, age=age)
+    sensor = off_target(sys)
+
+    sys.runner.tick()
+
+    assert (sensor.available, sensor.native_value) == (False, None)
+
+
+def test_off_target_is_unavailable_while_the_room_sensor_is_missing(tracker):
+    sys = make_system()
+    sys.states._states.clear()
+    sensor = off_target(sys)
+
+    sys.runner.tick()
+
+    assert sensor.available is False
+
+
+def test_off_target_uses_the_stale_time_set_in_the_options(tracker):
+    sys = make_system(config=Config(stale_after=600.0))
+    sys.states.set(ROOM_A, 23.0, age=700)
+    sensor = off_target(sys)
+
+    sys.runner.tick()
+
+    assert sensor.available is False
+
+
+def test_off_target_recovers_when_the_room_sensor_does(tracker):
+    sys = make_system()
+    sys.states.set(ROOM_A, "unavailable")
+    sensor = off_target(sys)
+    sys.runner.tick()
+    assert sensor.available is False
+
+    sys.states.set(ROOM_A, 22.4)
+    sys.runner.tick()
+
+    assert (sensor.available, sensor.native_value) == (True, 0.4)

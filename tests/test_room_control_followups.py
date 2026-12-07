@@ -11,6 +11,8 @@ AC4 "no other unique ID changes" -> unit (only the two room control patterns are
 AC5 "gate passes" -> the gate itself
 AC6 "a target changed while the tuning page is open survives; an edited target is saved as typed"
     -> unit (options flow through the stand-ins)
+
+Issue #86 AC5 "clearing a zone's sensor removes its off target sensor" -> unit (same fake registry)
 """
 import asyncio
 from types import SimpleNamespace
@@ -150,6 +152,21 @@ def test_setup_removes_room_control_entities_of_zones_no_longer_controlled(monke
 
     assert sorted(registry.removed) == [
         "x.at2plus_group_1_room_control_damper", "x.at2plus_group_1_room_control_target",
+    ]
+
+
+def test_setup_removes_the_off_target_sensor_of_a_zone_no_longer_controlled(monkeypatch):
+    """#86: the off target sensor goes with the zone's other room control entities."""
+    options = {CONF_ZONES: {"0": {CONF_SENSOR: "sensor.made_up_a", CONF_TARGET: 21.0}, "1": {CONF_TARGET: 22.0}}}
+    entities = ROOM_CONTROL_ENTITIES + [
+        "at2plus_group_0_room_control_off_target", "at2plus_group_1_room_control_off_target",
+    ]
+
+    registry = setup_with_registry(monkeypatch, options, {"e1": entities})
+
+    assert sorted(registry.removed) == [
+        "x.at2plus_group_1_room_control_damper", "x.at2plus_group_1_room_control_off_target",
+        "x.at2plus_group_1_room_control_target",
     ]
 
 
