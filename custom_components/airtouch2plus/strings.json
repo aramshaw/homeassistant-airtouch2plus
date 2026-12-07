@@ -61,7 +61,7 @@
           "stale_after": "Sensors that only report on change can be silent for hours. A sensor that is unavailable is ignored straight away.",
           "short_threshold": "With its damper fully open, a room more than this too warm (cooling) or too cool (heating) is short. It is also the margin every room needs past its target, the comfortable way, before the set-point moves back.",
           "short_time": "How long a room must stay short before each set-point move. If your rooms take a while to respond to a set-point change, raise this so each move takes effect before the next.",
-          "satisfied_time": "How long every room must be more than the short threshold past its target the comfortable way, with its damper near the lowest setting, before the set-point moves back a step. Raise it if the set-point swings back and forth.",
+          "satisfied_time": "How long every room must be past its target the comfortable way, by more than the \"A room is short when it is this far past its target\" setting and with its damper near the lowest setting, before the set-point moves back a step. Raise it if the set-point swings back and forth.",
           "setpoint_step": "How far each set-point move goes, in whole degrees.",
           "max_offset": "The furthest room control moves the set-point from where it started, either way. If a room stays short with the set-point at this limit, raise it.",
           "manual_hold": "With the switch on, after you change a controlled zone's damper or the set-point yourself, room control leaves it alone for this long. 0 means no hold."
