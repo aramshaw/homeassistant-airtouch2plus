@@ -821,7 +821,7 @@ def test_the_advisory_sensor_identities(tracker):
     assert damper.device_info == setpoint.device_info == status.device_info == AIRCON_DEVICE
 
 
-def test_sensor_setup_adds_a_suggested_damper_for_controlled_zones_only(tracker):
+def test_sensor_setup_adds_a_suggested_damper_and_off_target_for_controlled_zones_only(tracker):
     sys = make_system()
     hass = SimpleNamespace(data={"airtouch2plus": {"entry": sys.client}}, states=sys.states)
     entry = SimpleNamespace(entry_id="entry", async_on_unload=lambda func: None, runtime_data=sys.runner)

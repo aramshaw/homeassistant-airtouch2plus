@@ -74,7 +74,7 @@ While any room is within the short threshold of its target, the set-point doesn'
 
 The second page of **Configure**. Each field there shows a short version of what it does. Times are in seconds unless marked otherwise. The rule each setting feeds is in the linked section.
 
-To see what a change does, put the `<zone> off target` sensors ([README](../README.md#what-you-get)) on one history graph. Each room is a line around zero. Cooling wants it at or below zero, heating at or above. A line that swings back and forth across zero points to dampers swinging. A line that stays well off zero is a room not reaching its target.
+To see what a change does, put the `<zone> off target` sensors ([README](../README.md#what-you-get)) on one history graph. Each room is a line around zero. Cooling wants it at or below zero, heating at or above. A line that swings back and forth across zero points to dampers swinging. A line that stays on the wrong side of zero (above it when cooling, below it when heating) is a room not reaching its target. A line can sit well past zero on the comfortable side by design: see [Comfort band](#comfort-band).
 
 | Setting | Default | What it does | When to change it |
 |---|---|---|---|
