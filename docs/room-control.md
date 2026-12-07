@@ -38,11 +38,11 @@ Replace the placeholders with find and replace, in this order: the room sensor I
 | `sensor.zone_1_room_temperature`, `sensor.zone_2_room_temperature` | Each zone's room temperature sensor. | `sensor.bedroom_temperature` |
 | `sensor.outside_temperature` | An outside temperature sensor. If you don't have one, delete its card. | `sensor.backyard_temperature` |
 | `ac_aircon` | The aircon's name as it appears in its entity IDs: its climate entity ID without `climate.`. | `climate.ac_house` gives `ac_house` |
-| `zone_1`, `zone_2` | The zones with a room sensor, as they appear in their entity IDs: the zone's fan entity ID without `fan.`. | `fan.bedroom` gives `bedroom` |
-| `zone_3` | A zone without a room sensor, as for the zones above. | `fan.laundry` gives `laundry` |
+| `zone_1`, `zone_2` | The zones with a room sensor, as they appear in their entity IDs: the zone's fan entity ID after the aircon's name. | `fan.ac_house_bedroom` gives `bedroom` |
+| `zone_3` | A zone without a room sensor, as for the zones above. | `fan.ac_house_laundry` gives `laundry` |
 | `Zone 1`, `Zone 2`, `Zone 3` | The zone names shown in the headings. | `Bedroom` |
 
-If you renamed the aircon or a zone in Home Assistant, check its entity IDs in the list: they may not follow the pattern.
+The template's entity IDs follow Home Assistant 2026.4 and later, which puts the aircon's name in front of every entity ID. An install set up before Home Assistant 2026.4 may have some entities without the aircon's name in front, such as `select.favourite` or `fan.bedroom`. Entities added since, such as the `<zone> off target` sensors, have it. If the aircon's device has an area, its name may be in front too. So check each ID in the entity list as you replace the placeholders, and fix any that differ by hand. The same goes if you renamed the aircon or a zone.
 
 To add or remove zones:
 

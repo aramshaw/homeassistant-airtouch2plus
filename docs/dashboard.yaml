@@ -12,9 +12,13 @@
 #   ac_aircon                       the aircon's name as it appears in its entity
 #                                   IDs, for example climate.ac_aircon
 #   zone_1, zone_2                  zones with a room sensor, as they appear in
-#                                   their entity IDs, for example fan.zone_1
+#                                   their entity IDs, for example fan.ac_aircon_zone_1
 #   zone_3                          a zone without a room sensor
 #   Zone 1, Zone 2, Zone 3          the zone names shown in the headings
+#
+# The entity IDs follow Home Assistant 2026.4 and later, which puts the
+# aircon's name in front. An install set up before then may have some
+# without it, so check each one in Settings > Devices & services > Entities.
 #
 # Built-in cards only: heading, tile, markdown and history-graph.
 
@@ -50,7 +54,7 @@ views:
               - type: target-temperature
               - type: climate-fan-modes
           - type: tile
-            entity: select.favourite
+            entity: select.ac_aircon_favourite
             features:
               - type: select-options
           # Optional: delete this card if you don't have an outside sensor.
@@ -74,19 +78,19 @@ views:
                 entity: sensor.zone_1_room_temperature
                 show_state: true
               - type: entity
-                entity: sensor.zone_1_suggested_damper
+                entity: sensor.ac_aircon_zone_1_suggested_damper
                 show_state: true
                 state_content:
                   - state
                   - status
           - type: tile
-            entity: fan.zone_1
+            entity: fan.ac_aircon_zone_1
             tap_action:
               action: toggle
             features:
               - type: fan-speed
           - type: tile
-            entity: number.zone_1_target_temperature
+            entity: number.ac_aircon_zone_1_target_temperature
             features:
               - type: numeric-input
                 style: buttons
@@ -99,19 +103,19 @@ views:
                 entity: sensor.zone_2_room_temperature
                 show_state: true
               - type: entity
-                entity: sensor.zone_2_suggested_damper
+                entity: sensor.ac_aircon_zone_2_suggested_damper
                 show_state: true
                 state_content:
                   - state
                   - status
           - type: tile
-            entity: fan.zone_2
+            entity: fan.ac_aircon_zone_2
             tap_action:
               action: toggle
             features:
               - type: fan-speed
           - type: tile
-            entity: number.zone_2_target_temperature
+            entity: number.ac_aircon_zone_2_target_temperature
             features:
               - type: numeric-input
                 style: buttons
@@ -124,7 +128,7 @@ views:
             heading: Other zones
             heading_style: title
           - type: tile
-            entity: fan.zone_3
+            entity: fan.ac_aircon_zone_3
             tap_action:
               action: toggle
             features:
@@ -157,6 +161,6 @@ views:
           - type: history-graph
             hours_to_show: 24
             entities:
-              - entity: sensor.zone_1_off_target
-              - entity: sensor.zone_2_off_target
+              - entity: sensor.ac_aircon_zone_1_off_target
+              - entity: sensor.ac_aircon_zone_2_off_target
               - entity: climate.ac_aircon
