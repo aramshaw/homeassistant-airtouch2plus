@@ -400,14 +400,17 @@ def _aircon_pause(aircon: Aircon) -> Reason | None:
     return None
 
 
+def sensor_stale(
+    temperature: float | None, reported_at: float | None, now: float, config: Config
+) -> bool:
+    """A room reading room control can't use: none, or older than `stale_after`."""
+    return temperature is None or reported_at is None or now - reported_at > config.stale_after
+
+
 def _zone_pause(zone: Zone, now: float, config: Config) -> Reason | None:
     if not zone.on:
         return Reason.ZONE_OFF
-    if (
-        zone.temperature is None
-        or zone.reported_at is None
-        or now - zone.reported_at > config.stale_after
-    ):
+    if sensor_stale(zone.temperature, zone.reported_at, now, config):
         return Reason.SENSOR_STALE
     return None
 

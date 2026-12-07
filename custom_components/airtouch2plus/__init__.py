@@ -35,8 +35,10 @@ PLATFORMS: list[Platform] = [
 # speeds) before loading the platforms without them (#15).
 ABILITY_WAIT_SECONDS = 10
 
-# The per-zone room control entities: the suggested damper and the target.
-_ROOM_CONTROL_ZONE_ENTITY = re.compile(r"^at2plus_group_(\d+)_room_control_(?:damper|target)$")
+# The per-zone room control entities: the suggested damper, the target and
+# the off target sensor (#86).
+_ROOM_CONTROL_ZONE_ENTITY = re.compile(
+    r"^at2plus_group_(\d+)_room_control_(?:damper|target|off_target)$")
 
 
 async def _wait_for_abilities(client: At2PlusClient) -> None:
@@ -106,7 +108,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 def _remove_uncontrolled_room_control_entities(
     hass: HomeAssistant, entry: ConfigEntry, settings: Settings
 ) -> None:
-    """Remove this entry's room control damper and target entities for zones
+    """Remove this entry's per-zone room control entities for zones
     that have no room sensor (#56). Mapping a sensor again brings them back
     with the same unique IDs. Nothing else is touched."""
     registry = er.async_get(hass)
