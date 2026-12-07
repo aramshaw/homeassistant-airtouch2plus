@@ -1,0 +1,166 @@
+# AirTouch 2+ room control: template dashboard
+#
+# Paste this into a new dashboard's raw configuration editor, then replace the
+# placeholders below with your own names. The room control guide's Dashboard
+# section (docs/room-control.md) has the steps.
+#
+# Placeholders, replaced in this order:
+#
+#   sensor.zone_1_room_temperature  Zone 1's room temperature sensor (yours)
+#   sensor.zone_2_room_temperature  Zone 2's room temperature sensor (yours)
+#   sensor.outside_temperature      an outside temperature sensor (yours, optional)
+#   ac_aircon                       the aircon's name as it appears in its entity
+#                                   IDs, for example climate.ac_aircon
+#   zone_1, zone_2                  zones with a room sensor, as they appear in
+#                                   their entity IDs, for example fan.ac_aircon_zone_1
+#   zone_3                          a zone without a room sensor
+#   Zone 1, Zone 2, Zone 3          the zone names shown in the headings
+#
+# The entity IDs follow Home Assistant 2026.4 and later, which puts the
+# aircon's name in front. An install set up before then may have some
+# without it, so check each one in Settings > Devices & services > Entities.
+#
+# Built-in cards only: heading, tile, markdown and history-graph.
+
+views:
+  - title: Room control
+    type: sections
+    max_columns: 4
+    sections:
+      # Aircon
+      - type: grid
+        cards:
+          - type: heading
+            heading: Aircon
+            heading_style: title
+            badges:
+              - type: entity
+                entity: binary_sensor.ac_aircon_tcp_connection
+                show_state: true
+          - type: tile
+            entity: switch.ac_aircon_room_control
+            tap_action:
+              action: toggle
+          - type: tile
+            entity: sensor.ac_aircon_room_control_status
+            state_content:
+              - state
+              - reason
+          - type: tile
+            entity: climate.ac_aircon
+            features:
+              - type: climate-hvac-modes
+                style: icons
+              - type: target-temperature
+              - type: climate-fan-modes
+          - type: tile
+            entity: select.ac_aircon_favourite
+            features:
+              - type: select-options
+          # Optional: delete this card if you don't have an outside sensor.
+          - type: tile
+            entity: sensor.outside_temperature
+
+      # Rooms: one block per zone with a room sensor. Copy a block (heading,
+      # fan tile and target tile) for each extra zone, or delete one you don't
+      # need.
+      - type: grid
+        cards:
+          - type: heading
+            heading: Rooms
+            heading_style: title
+          # Zone 1
+          - type: heading
+            heading: Zone 1
+            heading_style: subtitle
+            badges:
+              - type: entity
+                entity: sensor.zone_1_room_temperature
+                show_state: true
+              - type: entity
+                entity: sensor.ac_aircon_zone_1_suggested_damper
+                show_state: true
+                state_content:
+                  - state
+                  - status
+          - type: tile
+            entity: fan.ac_aircon_zone_1
+            tap_action:
+              action: toggle
+            features:
+              - type: fan-speed
+          - type: tile
+            entity: number.ac_aircon_zone_1_target_temperature
+            features:
+              - type: numeric-input
+                style: buttons
+          # Zone 2
+          - type: heading
+            heading: Zone 2
+            heading_style: subtitle
+            badges:
+              - type: entity
+                entity: sensor.zone_2_room_temperature
+                show_state: true
+              - type: entity
+                entity: sensor.ac_aircon_zone_2_suggested_damper
+                show_state: true
+                state_content:
+                  - state
+                  - status
+          - type: tile
+            entity: fan.ac_aircon_zone_2
+            tap_action:
+              action: toggle
+            features:
+              - type: fan-speed
+          - type: tile
+            entity: number.ac_aircon_zone_2_target_temperature
+            features:
+              - type: numeric-input
+                style: buttons
+
+      # Other zones: a fan tile for each zone without a room sensor. Copy it
+      # per zone, or delete the section if every zone has a sensor.
+      - type: grid
+        cards:
+          - type: heading
+            heading: Other zones
+            heading_style: title
+          - type: tile
+            entity: fan.ac_aircon_zone_3
+            tap_action:
+              action: toggle
+            features:
+              - type: fan-speed
+
+      # Room control: needs no editing per zone, apart from the graph.
+      - type: grid
+        cards:
+          - type: heading
+            heading: Room control
+            heading_style: title
+          - type: tile
+            entity: sensor.ac_aircon_suggested_set_point
+            state_content:
+              - state
+              - reason
+              - baseline
+          - type: markdown
+            content: |
+              {% set zones = state_attr('sensor.ac_aircon_room_control_status', 'zones') or {} %}
+              | Zone | Status | Damper | Suggested |
+              |:--|:--|--:|--:|
+              {% for name, info in zones.items() -%}
+              | {{ name }} | {{ info.status }}: {{ info.reason }} | {{ info.current_damper }}% | {{ '➜ ' if info.change_suggested else '' }}{{ info.suggested_damper }}% |
+              {% endfor %}
+
+              ➜ marks a suggested change. With the Room control switch on, room control sends it. With the switch off, nothing is changed.
+          # One off target line per zone with a room sensor. The climate line
+          # shows the set-point and the return air temperature.
+          - type: history-graph
+            hours_to_show: 24
+            entities:
+              - entity: sensor.ac_aircon_zone_1_off_target
+              - entity: sensor.ac_aircon_zone_2_off_target
+              - entity: climate.ac_aircon

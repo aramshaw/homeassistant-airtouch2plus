@@ -35,6 +35,8 @@ With the `Room control` switch on, it sends the dampers and the set-point. With 
 
 How it decides, its limits, every tuning setting and when to change it, and what each status reason means: the [room control guide](docs/room-control.md).
 
+To see what it is doing, paste in the [template dashboard](docs/room-control.md#dashboard).
+
 ## What you get
 
 `<zone>` is the zone's name from the controller. Until the name arrives it shows as `Group <n>`.

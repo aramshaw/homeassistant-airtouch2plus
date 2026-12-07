@@ -1,6 +1,6 @@
 # Room control guide
 
-Everything about room control: how it works, how to set it up, how it moves the dampers and the set-point, its limits, the tuning settings and the reasons its sensors show. The entities it adds are listed in the [README](../README.md#what-you-get).
+Everything about room control: how it works, how to set it up, a template dashboard, how it moves the dampers and the set-point, its limits, the tuning settings and the reasons its sensors show. The entities it adds are listed in the [README](../README.md#what-you-get).
 
 Each rule is written once, in the section that owns it. The numbers in the rules are the defaults; each one is a [tuning](#tuning) setting.
 
@@ -19,6 +19,43 @@ The steps are in the README's [quick setup](../README.md#quick-setup).
 The suggestions update every minute and whenever a room sensor changes, with the switch on or off. Turning the switch on changes the status from `off` to `active`, or `paused` with the reason. After a restart, reload or reconnect it reads `paused` with `waiting_for_status` until the controller sends a fresh status, which can take up to 4 minutes, and nothing is sent before then. While paused, nothing is sent: no damper and no set-point.
 
 Change a target from the `<zone> target temperature` number, a dashboard, an automation or a schedule. It shows the same value as the Configure screen, and a change takes effect at once. Any other Configure change reloads the integration, which reconnects to the controller. A zone's target defaults to 22 °C.
+
+## Dashboard
+
+[dashboard.yaml](dashboard.yaml) is a template dashboard for room control. It uses Home Assistant's built-in cards only.
+
+To add it:
+
+1. Go to **Settings > Dashboards > Add dashboard**, pick **New dashboard from scratch**, name it and open it.
+2. Select the pencil to edit it, then the three-dot menu and **Raw configuration editor**.
+3. Replace everything in the editor with the contents of `dashboard.yaml`.
+4. Replace the placeholders (below) and save.
+
+Replace the placeholders with find and replace, in this order: the room sensor IDs contain the zone placeholders, so they go first. Your entity IDs are under **Settings > Devices & services > Entities**.
+
+| Placeholder | Replace with | Example |
+|---|---|---|
+| `sensor.zone_1_room_temperature`, `sensor.zone_2_room_temperature` | Each zone's room temperature sensor. | `sensor.bedroom_temperature` |
+| `sensor.outside_temperature` | An outside temperature sensor. If you don't have one, delete its card. | `sensor.backyard_temperature` |
+| `ac_aircon` | The aircon's name as it appears in its entity IDs: its climate entity ID without `climate.`. | `climate.ac_house` gives `ac_house` |
+| `zone_1`, `zone_2` | The zones with a room sensor, as they appear in their entity IDs: the zone's fan entity ID after the aircon's name. | `fan.ac_house_bedroom` gives `bedroom` |
+| `zone_3` | A zone without a room sensor, as for the zones above. | `fan.ac_house_laundry` gives `laundry` |
+| `Zone 1`, `Zone 2`, `Zone 3` | The zone names shown in the headings. | `Bedroom` |
+
+The template's entity IDs follow Home Assistant 2026.4 and later, which puts the aircon's name in front of every entity ID. An install set up before Home Assistant 2026.4 may have some entities without the aircon's name in front, such as `select.favourite` or `fan.bedroom`. Entities added since, such as the `<zone> off target` sensors, have it. If the aircon's device has an area, its name may be in front too. So check each ID in the entity list as you replace the placeholders, and fix any that differ by hand. The same goes if you renamed the aircon or a zone.
+
+To add or remove zones:
+
+- **Rooms:** each zone with a room sensor has a block: a heading, a zone tile and a target tile. Copy a block for each extra zone, or delete one you don't need. Add or remove the zone's `<zone> off target` sensor in the graph as well.
+- **Other zones:** one zone tile per zone without a room sensor. Copy it for each, or delete the section.
+- The zone table needs no editing: it lists every controlled zone.
+
+What each part shows:
+
+- **Aircon:** the `TCP connection` badge, the `Room control` switch (tap to turn it on or off) beside `Room control status` with its reason, the aircon with its modes, set-point and fan speed, `Favourite`, and an optional outside temperature.
+- **Rooms:** for each zone, the room temperature and the suggested damper with the zone's status in the heading, the zone tile (tap to turn the zone on or off, and its speed is the damper) and the zone's target.
+- **Other zones:** the zone tile, as above.
+- **Room control:** `Suggested set-point` with its reason and the starting set-point (`baseline`), a table of each zone's status, reason, damper and suggested damper, with ➜ marking a suggested change, and a 24-hour graph of each zone's `<zone> off target` sensor with the aircon's set-point and temperature. How to read the graph is under [Tuning](#tuning). What the reasons mean is under [Reasons](#reasons).
 
 ## How the dampers move
 
@@ -74,7 +111,7 @@ While any room is within the short threshold of its target, the set-point doesn'
 
 The second page of **Configure**. Each field there shows a short version of what it does. Times are in seconds unless marked otherwise. The rule each setting feeds is in the linked section.
 
-To see what a change does, put the `<zone> off target` sensors ([README](../README.md#what-you-get)) on one history graph. Each room is a line around zero. Cooling wants it at or below zero, heating at or above. A line that swings back and forth across zero points to dampers swinging. A line that stays on the wrong side of zero (above it when cooling, below it when heating) is a room not reaching its target. A line can sit well past zero on the comfortable side by design: see [Comfort band](#comfort-band).
+To see what a change does, put the `<zone> off target` sensors ([README](../README.md#what-you-get)) on one history graph (the [template dashboard](#dashboard) has one). Each room is a line around zero. Cooling wants it at or below zero, heating at or above. A line that swings back and forth across zero points to dampers swinging. A line that stays on the wrong side of zero (above it when cooling, below it when heating) is a room not reaching its target. A line can sit well past zero on the comfortable side by design: see [Comfort band](#comfort-band).
 
 | Setting | Default | What it does | When to change it |
 |---|---|---|---|
