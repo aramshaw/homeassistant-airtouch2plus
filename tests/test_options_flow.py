@@ -150,6 +150,35 @@ def test_every_tuning_setting_has_a_label():
         assert set(labels["options"]["step"]["tuning"]["data"]) == TUNING_KEYS, name
 
 
+# #84: AC3 "every tuning field shows help text, and the tuning step links to the guide"
+#      -> unit (the field keys come from the form's own TUNING_RANGES, so a new setting
+#         can't ship without help; checked in strings.json and en.json alike)
+
+
+def tuning_strings():
+    component = Path(config_flow.__file__).parent
+    for name in ("strings.json", os.path.join("translations", "en.json")):
+        yield name, json.loads((component / name).read_text(encoding="utf-8"))["options"]["step"]["tuning"]
+
+
+def test_every_tuning_field_has_help_text():
+    for name, tuning in tuning_strings():
+        help_text = tuning.get("data_description", {})
+        assert set(help_text) == set(config_flow.TUNING_RANGES), name
+        assert all(text.strip() for text in help_text.values()), name
+
+
+def test_strings_and_translation_give_the_same_help_text():
+    (_, strings), (_, english) = tuning_strings()
+    assert strings["data_description"] == english["data_description"]
+    assert strings["description"] == english["description"]
+
+
+def test_tuning_step_links_to_the_room_control_guide():
+    for name, tuning in tuning_strings():
+        assert "docs/room-control.md" in tuning["description"], name
+
+
 def test_zone_fields_pick_a_temperature_sensor_and_a_target():
     schema = run(options_flow().async_step_init())["data_schema"].schema
     markers = {str(marker): marker for marker in schema}
