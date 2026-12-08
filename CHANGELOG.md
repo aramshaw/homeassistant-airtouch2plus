@@ -4,6 +4,9 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Changed
+- **The README now says room control is optional, and has an Upgrading section.** Before, room control led the README and nothing said you could use the integration without room sensors, or that upgrading leaves room control off. Now the Room control section opens by saying it is optional and off until you pick a sensor and turn the switch on, and a new Upgrading section covers moving from 0.4.x: each zone's controls move onto the aircon device, entity IDs don't change, and automations that target a zone's device need updating.
+
 ## [0.6.5] - 2026-12-07
 
 ### Added
