@@ -2,7 +2,7 @@
 
 A Home Assistant integration for the Polyaire AirTouch 2+ ducted aircon controller. It talks to the controller over your local network, with no cloud.
 
-It started as a fork of [nathanvdh's AirTouch 2+ integration](https://github.com/nathanvdh/homeassistant-airtouch2plus) to fix dropped connections. It then added a damper slider per zone, favourites, and room control: local automation that manages each room's temperature using that room's own sensor.
+It started as a fork of [nathanvdh's AirTouch 2+ integration](https://github.com/nathanvdh/homeassistant-airtouch2plus) to fix dropped connections. It then added a damper slider per zone, favourites, and optional room control: local automation that manages each room's temperature using that room's own sensor.
 
 It is built on nathanvdh's integration and his [airtouch2 library](https://github.com/nathanvdh/airtouch2-python). The connection handling also draws on [slippery-carrot's AirTouch 2+ Enhanced](https://github.com/slippery-carrot/Airtouch2Plus-Home-Assistant-Integration). The library is bundled, so there is nothing else to install.
 
@@ -20,7 +20,13 @@ It is built on nathanvdh's integration and his [airtouch2 library](https://githu
 
 The integration finds the aircon and its zones, and puts their entities on the aircon's device.
 
+## Upgrading
+
+From 0.4.x: each zone's controls move onto the aircon device. Entity IDs don't change, so dashboards and automations that use entities keep working. Automations that target a zone's device need updating. Room control stays off until you set it up.
+
 ## Room control
+
+Room control is optional. You don't need room sensors to use this integration: without them it works like any AirTouch 2+ integration, with the aircon, zones, dampers, favourites and the console temperature. Room control does nothing until you pick a sensor for a zone and turn on the `Room control` switch, which is off after install or upgrade. The switch, `Room control status` and `Suggested set-point` still appear; with the switch off they only show suggestions.
 
 Room control uses a temperature sensor in each room to manage that room's temperature. Dampers go first: rooms short of their target (too warm when cooling, too cool when heating) get more air, and rooms past it get less. Only when a room is still short with its damper fully open does it move the aircon's single set-point, a degree at a time. It moves the set-point back once every room is satisfied.
 
