@@ -55,7 +55,7 @@
           "ki_heat": "As the cooling integral gain, when heating.",
           "deadband": "A room this close to its target gets no damper change, unless the minimum total damper needs one. Wider means fewer damper changes and less exact temperatures.",
           "min_interval": "With the switch on, a zone gets at most one damper change in this time. The minimum total damper doesn't wait for it.",
-          "step": "Room control works out dampers in steps of this size. What it suggests and sends is always a multiple of 5%, the controller's step. A bigger step means fewer, bigger damper changes.",
+          "step": "Room control works out dampers in steps of this size: 5 to 25, in 5s, as the controller moves dampers in 5% steps. A bigger step means fewer, bigger damper changes.",
           "zone_min": "Room control never suggests a damper below this, and never below 5% even with this at 0: it never closes a zone. Raise it if a zone is too noisy at low airflow.",
           "airflow_floor": "If the zones that are on add up to less than this, room control opens controlled zones further, straight away, to protect the aircon. Lower it only if you know your aircon copes with less airflow.",
           "stale_after": "Sensors that only report on change can be silent for hours. A sensor that is unavailable is ignored straight away.",

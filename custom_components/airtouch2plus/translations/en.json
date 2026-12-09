@@ -60,7 +60,7 @@
                     "short_threshold": "With its damper fully open, a room more than this too warm (cooling) or too cool (heating) is short. It is also the margin every room needs past its target, the comfortable way, before the set-point moves back.",
                     "short_time": "How long a room must stay short before each set-point move. If your rooms take a while to respond to a set-point change, raise this so each move takes effect before the next.",
                     "stale_after": "Sensors that only report on change can be silent for hours. A sensor that is unavailable is ignored straight away.",
-                    "step": "Room control works out dampers in steps of this size. What it suggests and sends is always a multiple of 5%, the controller's step. A bigger step means fewer, bigger damper changes.",
+                    "step": "Room control works out dampers in steps of this size: 5 to 25, in 5s, as the controller moves dampers in 5% steps. A bigger step means fewer, bigger damper changes.",
                     "zone_min": "Room control never suggests a damper below this, and never below 5% even with this at 0: it never closes a zone. Raise it if a zone is too noisy at low airflow."
                 },
                 "description": "The defaults suit most homes. Times are in seconds unless marked otherwise. What each setting does and when to change it: [room control guide](https://github.com/aramshaw/homeassistant-airtouch2plus/blob/master/docs/room-control.md#tuning).",

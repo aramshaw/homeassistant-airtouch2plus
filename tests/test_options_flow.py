@@ -12,6 +12,9 @@ AC6 "the initial setup flow (host entry) is unchanged" -> unit (user step; locks
 AC7 "no entity unique ID changes" -> no test (no entity code touched)
 AC8 "options screen lists every zone on the real system" -> MANUAL
 AC9 "gate passes" -> the gate itself
+
+Issue #71 item 4 "the tuning page offers the damper step in 5s only" -> unit (the form's selector)
+Issue #71 item 4 "a saved step of 3 reads as 5" -> unit (pure function, and through the form)
 """
 import asyncio
 import json
@@ -19,6 +22,8 @@ import os
 from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 import custom_components.airtouch2plus as integration
 from custom_components.airtouch2plus import config_flow
@@ -318,6 +323,37 @@ def test_any_other_stored_stale_after_is_kept():
 
 def test_the_options_screen_accepts_stale_after_up_to_a_day():
     assert config_flow.TUNING_RANGES["stale_after"][1] == 86400
+
+
+# Issue #71 item 4: the damper step is a multiple of 5, as the controller's is
+
+
+def tuning_form(options=None):
+    flow = options_flow(options)
+    run(flow.async_step_init())
+    return run(flow.async_step_zones({"Lounge target": 22.0, "Study target": 22.0, "Group 2 target": 22.0}))
+
+
+def test_the_tuning_page_offers_the_damper_step_in_5s_from_5_to_25():
+    form = tuning_form()
+    step = form["data_schema"].schema[form_fields(form)["step"]].config
+
+    assert (step["min"], step["max"], step["step"]) == (5, 25, 5)
+
+
+@pytest.mark.parametrize("saved, step", [
+    (3, 5), (3.0, 5), (1, 5), (7, 5), (8, 10), (12, 10), (13, 15), (22, 20), (23, 25), (25, 25), (10.0, 10),
+])
+def test_a_saved_damper_step_reads_as_the_nearest_multiple_of_5(saved, step):
+    config = config_from_options({"step": saved}).config
+
+    assert config.step == step
+    assert type(config.step) is int
+
+
+def test_reopening_with_a_saved_step_of_3_shows_5():
+    """The form opens on a value it accepts, so saving it unchanged works."""
+    assert shown(form_fields(tuning_form({"step": 3}))["step"]) == 5
 
 
 # Issue #25: more responsive supervisor defaults; a saved value is kept as it is

@@ -59,8 +59,8 @@ What each part shows:
 
 ## How the dampers move
 
-- Room control works out each damper in steps of the damper step setting (5% by default). It never suggests a damper below the lowest damper setting (30% by default), rounded up to the damper step.
-- Every damper it suggests or sends is a multiple of 5%, the controller's step, whatever the damper step setting is. It is never below 5%, even with the lowest damper setting at 0: a 0% damper may close the zone, and room control never turns a zone off.
+- Room control works out each damper in steps of the damper step setting (5% by default, and always a multiple of 5). It never suggests a damper below the lowest damper setting (30% by default), rounded up to the damper step.
+- Every damper it suggests or sends is a multiple of 5%, the controller's step. It is never below 5%, even with the lowest damper setting at 0: a 0% damper may close the zone, and room control never turns a zone off.
 - With the switch on, each zone gets at most one damper change every 5 minutes (the minimum time between damper changes). Only a change that is sent counts. The [airflow floor](#airflow-floor) is the one exception.
 - One change can move a damper several 5% steps at once.
 - A room within the deadband (0.3 °C either side of its target) gets no damper change from its own temperature.
@@ -89,6 +89,7 @@ This overrides the deadband and doesn't wait for the minimum time between damper
 With the switch on:
 
 - If you change a controlled zone's damper on the console or the app, room control leaves that zone alone for an hour (the "manual change wins for" setting), then carries on from where you left it.
+- A zone's damper moving to the value room control sent counts as its own change. If the zone's next status shows another damper, the send didn't take, and a later change to that value is yours.
 - If you change the set-point yourself, that becomes the new starting point, and room control leaves the set-point alone for the same time.
 - A restart or reload of the integration ends a hold early, and so does saving any setting other than a zone target. Turning the switch off also ends it. With the setting at 0 there is no hold.
 
@@ -121,7 +122,7 @@ To see what a change does, put the `<zone> off target` sensors ([README](../READ
 | Heating integral gain (damper % per °C per second) | 0.02 | As the cooling gain, when heating. | As the cooling gain, when heating. |
 | Deadband (°C either side of the target) | 0.3 | How close to its target a room is left alone. [Dampers](#how-the-dampers-move). | Dampers change too often for small swings: widen it. You want rooms held closer to target: narrow it. |
 | Minimum time between damper changes to a zone (seconds) | 300 | The wait between damper changes to one zone. [Dampers](#how-the-dampers-move). | Dampers swing back and forth, or rooms are slow to respond to a damper change: raise it. |
-| Damper step (%) | 5 | The step room control works out dampers in. [Dampers](#how-the-dampers-move). | You want fewer, bigger damper changes: raise it (to 10, say). |
+| Damper step (%) | 5 | The step room control works out dampers in: 5 to 25, in 5s. A step saved before 5s were required counts as the nearest multiple of 5 (at least 5). [Dampers](#how-the-dampers-move). | You want fewer, bigger damper changes: raise it (to 10, say). |
 | Lowest damper setting (%) | 30 | The lowest damper room control suggests. [Dampers](#how-the-dampers-move). | A zone is too noisy at low airflow: raise it. |
 | Minimum total damper across zones that are on (%) | 100 | The total the airflow floor keeps up. [Airflow floor](#airflow-floor). | Lower it only if you know your aircon copes with less airflow. |
 | Ignore a room sensor that hasn't reported for (seconds) | 21600 (6 hours) | How long a sensor can stay quiet before it counts as stale. [How it works](#how-it-works). A saved 900, the old default, is read as the new default. | A room keeps pausing with `sensor_stale` while its sensor works (sensors that only report on change can be silent for hours): raise it. |
