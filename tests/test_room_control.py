@@ -904,6 +904,17 @@ def test_a_move_can_leave_the_timers_running():
     assert after == SetpointState(short_since={1: 0.0})
 
 
+def test_a_step_back_can_leave_the_timers_running():
+    # Issue #40: the same hold for the step back towards the baseline.
+    state = SetpointState(satisfied_since=0.0)
+    snapshot = snap(happy_cool(SATISFIED_TIME), now=SATISFIED_TIME)
+
+    rec, after = supervise(snapshot, 23, 24, state, CONFIG, restart_timers=False)
+
+    assert (rec.setpoint, rec.reason) == (24, Reason.SATISFIED)
+    assert after == SetpointState(satisfied_since=0.0)
+
+
 def test_step_back_waits_the_satisfied_time_after_a_move():
     out, _, _ = supervise_for(
         lambda n: [happy_cool(n)], seconds=SATISFIED_TIME * 2 - 60, setpoint=21, baseline=24,

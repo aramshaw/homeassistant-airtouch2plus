@@ -68,7 +68,7 @@ import custom_components.airtouch2plus as integration
 from custom_components.airtouch2plus import room_control_runner as runner_module
 from custom_components.airtouch2plus import sensor as sensor_platform
 from custom_components.airtouch2plus import switch as switch_platform
-from custom_components.airtouch2plus.room_control import Config, Settings, ZoneSettings
+from custom_components.airtouch2plus.room_control import Config, Settings, ZoneSettings, _lowest
 from custom_components.airtouch2plus.room_control_runner import RoomControlRunner
 
 AIRCON_DEVICE = {"identifiers": {("airtouch2plus", "at2plus_ac_0")}}
@@ -595,6 +595,30 @@ def test_applying_a_suggested_set_point_restarts_the_wait(tracker):
     sys.runner.tick()
 
     assert (sys.runner.setpoint.suggested, sys.runner.setpoint.change) == (23, False)
+
+
+def test_an_unapplied_step_back_suggestion_stays_across_ticks(tracker):
+    """Issue #40: set-point 24 as the baseline, the suggested 23 applied, then
+    every room satisfied. Nothing is applied, so the suggestion to step back to
+    24 must stay from the satisfied time on, not flicker to holding."""
+    sys = make_system(set_point=24.0, manual_hold=1.0)  # the damper change below is not a hold
+    _apply_suggestion_later(sys)
+    sys.client.groups_by_id[1].status.damp = _lowest(Config())
+
+    seen = {}
+    for minute in range(41):
+        sys.states.set(ROOM_A, 21.4)  # 0.6 C under its target: satisfied
+        sys.runner.tick()
+        seen[minute] = (sys.runner.setpoint.suggested, sys.runner.setpoint.change,
+                        sys.runner.setpoint.reason.value)
+        sys.clock.now += 60
+
+    # The first tick still sees the zone held (the damper change above), so
+    # the satisfied time starts a minute late.
+    satisfied_minute = int(Config().satisfied_time // 60) + 1
+    assert {m: seen[m] for m in range(satisfied_minute, 41)} == {
+        m: (24, True, "satisfied") for m in range(satisfied_minute, 41)
+    }
 
 
 # Availability of the advisory sensors
