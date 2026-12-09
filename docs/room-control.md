@@ -72,12 +72,28 @@ If the zones that are on add up to less than 100% between them, room control ope
 
 This overrides the deadband and doesn't wait for the minimum time between damper changes: with the switch on it is sent straight away, so a zone can change again within a minute.
 
+Without a spill zone, the extra air goes into a room that may already be at its target, and that room ends up too cool (cooling) or too warm (heating). A spill zone gives that air somewhere else to go:
+
+- Pick it in the tuning settings: any zone, with a room sensor or not, such as a hallway or living area that can take extra air. It is "No spill zone" until you pick one.
+- While it is on, the airflow floor opens the spill zone first, up to fully open, and only then the controlled zones as above.
+- A spill zone without a room sensor goes back to its own damper once the floor no longer needs the extra air, while the switch is on and the zone is on. Room control only ever adds the floor's opening to it. Its own damper is kept until the zone shows it again: with the switch off, and across a restart or reload, unless its damper was changed meanwhile. If the zone's next status doesn't show the damper sent, it is sent again. If you change its damper by hand, that becomes its own damper, and with the switch on room control leaves it alone for the "manual change wins for" time.
+- If you pick another spill zone, or none, while the floor holds one open, the old one goes back to its own damper the same way: once the switch is on, a fresh status has arrived and the zone is on, and again if it didn't take. If its damper was changed in the meantime, it keeps that one.
+- While the spill zone is off, or within that time, the floor opens the controlled zones as it would without one.
+
+While the floor is opening dampers, the set-point can also move past where it started: see [How the set-point moves](#how-the-set-point-moves).
+
 ## How the set-point moves
 
 - The starting point is the aircon's set-point when you turn the switch on. It is kept across a restart, unless the set-point was changed while Home Assistant was down (a set-point room control sent that lands meanwhile doesn't count).
 - A room is short when its damper is fully open and it is still more than 0.5 °C (the short threshold) too warm (cooling) or too cool (heating). Once a room has been short for 10 minutes, room control moves the set-point 1 °C: down when cooling, up when heating. Each move restarts the wait, so the next move waits another 10 minutes.
 - It never moves further from the starting point than the "furthest the set-point may move" setting (3 °C by default), and never outside the aircon's own range.
 - A room is satisfied when it is more than the short threshold past its target the comfortable way (cooler when cooling, warmer when heating), with its damper near the lowest damper setting. A room exactly at the threshold doesn't count. A damper also counts as near the lowest setting if the [airflow floor](#airflow-floor) needs it that high, given the dampers of the other zones that are on. Once every room has been satisfied for 20 minutes, room control moves the set-point one step back towards the starting point. What this means for comfort is under [Comfort band](#comfort-band).
+- The lift: at the starting point or past it the comfortable way (warmer when cooling, cooler when heating), the set-point moves one more step that way (reason `spill_lift`) once all of these have held for the same 20 minutes:
+  - every room is at its target or past it the comfortable way;
+  - every room's damper is at or below 80%, so it has room to open as the air gets warmer (cooling) or cooler (heating). The 80% is fixed, not a tuning setting;
+  - the [airflow floor](#airflow-floor) is opening dampers: the zones that are on add up to less than one damper step over the minimum total.
+
+  The lift stops at the "furthest the set-point may move" limit. A room going short brings the set-point back down (up when heating) under the short rule above, one step each short time. The move back towards the starting point keeps the satisfied rule above, margin and all; while the lift's conditions hold, the lift wins.
 - The aircon occasionally ignores a command. If its status doesn't show the new set-point, room control sends it again a minute later, up to 3 times in all, then logs one warning and stops sending it. Its next move, when the wait is up, is one step from the set-point the aircon shows.
 - A change to the set-point room control sent within 5 minutes of its last send counts as its own: the controller's status can't tell the two apart. After the connection drops, the 5 minutes start again from the first status the controller sends once it's back, so a set-point sent just before the connection dropped is still room control's own. Any other change is yours: see [Manual changes](#manual-changes).
 - Turning the aircon off doesn't put the set-point back: while the aircon is off, room control leaves it as it is. The aircon starts at room control's set-point next time, and room control moves it back towards the starting point as above, once every room is satisfied.
@@ -88,7 +104,7 @@ This overrides the deadband and doesn't wait for the minimum time between damper
 
 With the switch on:
 
-- If you change a controlled zone's damper on the console or the app, room control leaves that zone alone for an hour (the "manual change wins for" setting), then carries on from where you left it.
+- If you change a controlled zone's damper on the console or the app, room control leaves that zone alone for an hour (the "manual change wins for" setting), then carries on from where you left it. The same goes for the [spill zone](#airflow-floor).
 - A zone's damper moving to the value room control sent counts as its own change. If the zone's next status shows another damper, the send didn't take, and a later change to that value is yours.
 - If you change the set-point yourself, that becomes the new starting point, and room control leaves the set-point alone for the same time.
 - A restart or reload of the integration ends a hold early, and so does saving any setting other than a zone target. Turning the switch off also ends it. With the setting at 0 there is no hold.
@@ -101,6 +117,8 @@ The aircon's set-point moves in whole degrees, so when the set-point that would 
 - The comfortable way (cooler when cooling, warmer when heating): a room can end up further than the short threshold off target, with its damper at the lowest setting. One set-point serves every room, and it stays where the room that needs it most needs it. The room the airflow floor holds open can end up further off still.
 
 While any room is within the short threshold of its target, the set-point doesn't move back towards the starting point. On a mild evening it can stay there until the rooms cool (or warm) further, or you turn the switch off.
+
+The lift past the starting point needs no margin: rooms at their targets are enough. It only happens while the airflow floor is opening dampers, and then a room that goes short brings it back. So on a mild night with few zones on, the set-point can settle a degree or two past where you set it, with the rooms near their targets rather than the floor's room well past its.
 
 ## Limits
 
@@ -125,10 +143,11 @@ To see what a change does, put the `<zone> off target` sensors ([README](../READ
 | Damper step (%) | 5 | The step room control works out dampers in: 5 to 25, in 5s. A step saved before 5s were required counts as the nearest multiple of 5 (at least 5). [Dampers](#how-the-dampers-move). | You want fewer, bigger damper changes: raise it (to 10, say). |
 | Lowest damper setting (%) | 30 | The lowest damper room control suggests. [Dampers](#how-the-dampers-move). | A zone is too noisy at low airflow: raise it. |
 | Minimum total damper across zones that are on (%) | 100 | The total the airflow floor keeps up. [Airflow floor](#airflow-floor). | Lower it only if you know your aircon copes with less airflow. |
+| Spill zone | No spill zone | The zone the airflow floor opens first. [Airflow floor](#airflow-floor). | A room the floor holds open runs too cool (cooling) or too warm (heating): pick a zone that can take the extra air. |
 | Ignore a room sensor that hasn't reported for (seconds) | 21600 (6 hours) | How long a sensor can stay quiet before it counts as stale. [How it works](#how-it-works). A saved 900, the old default, is read as the new default. | A room keeps pausing with `sensor_stale` while its sensor works (sensors that only report on change can be silent for hours): raise it. |
 | A room is short when it is this far past its target, the wrong way (°C) | 0.5 | The short threshold: the margin for both set-point rules. [Set-point](#how-the-set-point-moves), [Comfort band](#comfort-band). | Rooms run too warm (cooling) or too cool (heating) before the set-point moves: lower it. The set-point moves back and forth: raise it. |
 | Move the set-point once a room has been short for (seconds) | 600 | How long a room must stay short before the set-point moves (or, with the switch off, a move is suggested). [Set-point](#how-the-set-point-moves). | Rooms are slow to respond to a set-point move, so the next move comes before the last one has worked: raise it, and the satisfied time with it. |
-| Move the set-point back once every room has been satisfied for (seconds) | 1200 | How long every room must stay satisfied before the set-point moves back. [Set-point](#how-the-set-point-moves). | The set-point swings back and forth: raise it. The set-point stays off the starting point too long once rooms are comfortable: lower it. |
+| Move the set-point back once every room has been satisfied for (seconds) | 1200 | How long every room must stay satisfied before the set-point moves back, and the wait before each lift past the starting point. [Set-point](#how-the-set-point-moves). | The set-point swings back and forth: raise it. The set-point stays off the starting point too long once rooms are comfortable: lower it. |
 | Set-point step (°C) | 1 | How far each set-point move goes. | One-degree moves are too small to make a difference: raise it. |
 | Furthest the set-point may move from where it started (°C) | 3 | The limit either side of the starting set-point. | A room stays short with the set-point at the limit (reason `at_limit`): raise it. You want the set-point kept closer to where you set it: lower it. |
 | A manual change wins for (minutes) | 60 | How long a change you make by hand holds. [Manual changes](#manual-changes). | Room control takes back over too soon after you change something: raise it. |
@@ -172,7 +191,8 @@ The `Suggested set-point` sensor carries `reason`, `change_suggested` and `basel
 
 - `room_short`: a room has been short long enough, so the set-point moves.
 - `satisfied`: every room has been satisfied long enough, so the set-point moves back.
-- `at_limit`: a room is short, but the set-point is already as far from the starting point as allowed.
+- `spill_lift`: the airflow floor is opening dampers and every room is at its target or past it the comfortable way, with its damper at or below 80%, so the set-point moves past the starting point (the lift).
+- `at_limit`: a room is short, or the lift is due, but the set-point is already as far from the starting point as allowed.
 - `at_baseline`: every room is satisfied and the set-point is already at the starting point.
 - `holding`: no move is due yet.
 - `manual_hold`: with the switch on, the set-point was changed by hand within the "manual change wins for" time.

@@ -18,10 +18,13 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
 )
 
-from .const import CONF_MANUAL_HOLD, CONF_SENSOR, CONF_TARGET, CONF_ZONES, DOMAIN, zone_labels
-from .room_control import Settings, ZoneSettings, config_from_options
+from .const import CONF_MANUAL_HOLD, CONF_SENSOR, CONF_SPILL_ZONE, CONF_TARGET, CONF_ZONES, DOMAIN, zone_labels
+from .room_control import SPILL_NONE, Settings, ZoneSettings, config_from_options
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -173,14 +176,33 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
                 self._zones[str(zone_id)][CONF_TARGET] = stored.get(zone_id, ZoneSettings()).target
             return self.async_create_entry(data={CONF_ZONES: self._zones, **user_input})
 
-        values = _tuning_values(config_from_options(self.config_entry.options))
-        schema = {
-            vol.Required(key, default=values[key]): NumberSelector(
+        settings = config_from_options(self.config_entry.options)
+        values = _tuning_values(settings)
+        schema: dict[Any, Any] = {}
+        for key, (low, high, step) in TUNING_RANGES.items():
+            schema[vol.Required(key, default=values[key])] = NumberSelector(
                 NumberSelectorConfig(min=low, max=high, step=step, mode=NumberSelectorMode.BOX)
             )
-            for key, (low, high, step) in TUNING_RANGES.items()
-        }
+            if key == "airflow_floor":
+                schema[self._spill_marker(settings)] = self._spill_selector()
         return self.async_show_form(step_id="tuning", data_schema=vol.Schema(schema))
+
+    def _spill_marker(self, settings: Settings) -> vol.Required:
+        """The spill zone field (#93), on the saved zone while the controller
+        still reports it, otherwise none."""
+        saved = settings.spill_zone
+        return vol.Required(CONF_SPILL_ZONE, default=str(saved) if saved in self._labels else SPILL_NONE)
+
+    def _spill_selector(self) -> SelectSelector:
+        """No spill zone, or any zone, controlled or not. Zone names come from
+        the controller, so the options carry their own labels. "No spill
+        zone" is shown from the translation strings; its label here is only
+        the fallback the selector requires."""
+        options = [{"value": SPILL_NONE, "label": "No spill zone"}] + [
+            {"value": str(zone_id), "label": label} for zone_id, label in self._labels.items()
+        ]
+        return SelectSelector(SelectSelectorConfig(
+            options=options, mode=SelectSelectorMode.DROPDOWN, translation_key=CONF_SPILL_ZONE))
 
 
 def _tuning_values(settings: Settings) -> dict[str, float]:

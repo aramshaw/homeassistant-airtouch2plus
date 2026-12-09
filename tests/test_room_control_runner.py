@@ -1986,7 +1986,7 @@ def test_the_switch_saves_the_baseline_and_the_set_point(tracker):
     run(sys, 60)
 
     assert switch.extra_restore_state_data.as_dict() == {
-        "baseline": 24, "setpoint": 23, "sent": None, "restore": None}
+        "baseline": 24, "setpoint": 23, "sent": None, "restore": None, "spill": []}
 
 
 def _echo_records(runner):
@@ -2019,7 +2019,7 @@ def test_a_send_that_lands_while_home_assistant_is_down_does_not_become_the_base
     switch = switch_platform.RoomControlSwitch(sys.runner)
     run(sys, SHORT)  # 23 sent, not echoed before the restart
     saved = switch.extra_restore_state_data.as_dict()
-    assert saved == {"baseline": 24, "setpoint": 24, "sent": 23, "restore": None}
+    assert saved == {"baseline": 24, "setpoint": 24, "sent": 23, "restore": None, "spill": []}
 
     after = make_system(set_point=23.0)  # it landed while Home Assistant was down
     _restored_with(switch_platform.RoomControlSwitch(after.runner), "on", saved)
