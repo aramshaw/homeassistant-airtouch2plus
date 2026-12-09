@@ -167,6 +167,10 @@ class SetpointRecommendation:
 SETPOINT_MIN = 10  # the aircon's limits (AcControl)
 SETPOINT_MAX = 35
 
+# The controller's damper step: every damper sent is a multiple of it, and
+# so is the damper step setting (#71).
+DAMPER_STEP = 5
+
 # Keys in the config entry's options (#22). Tuning values are stored under
 # Config's field names. Defined here, beside the parser, and re-exported by
 # const.py: this module can't import the package.
@@ -208,6 +212,10 @@ def config_from_options(options: Mapping) -> Settings:
     }
     if tuning.get("stale_after") == OLD_STALE_AFTER:
         del tuning["stale_after"]  # saved as the old default: use the new one (#68)
+    if "step" in tuning:
+        # Saved before the step had to be a multiple of 5 (#71): the nearest
+        # one, at least 5, so the logic rounds as the runner sends (#72).
+        tuning["step"] = max(DAMPER_STEP, DAMPER_STEP * round(tuning["step"] / DAMPER_STEP))
     zones = {
         int(zone_id): ZoneSettings(
             sensor=values.get(CONF_SENSOR),

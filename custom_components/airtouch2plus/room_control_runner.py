@@ -34,6 +34,7 @@ from homeassistant.helpers.event import (
 )
 
 from .room_control import (
+    DAMPER_STEP,
     SETPOINT_MAX,
     SETPOINT_MIN,
     Aircon,
@@ -58,9 +59,6 @@ OFF = "off"
 ADVISORY = "advisory"
 ACTIVE = "active"
 PAUSED = "paused"
-
-# The controller's damper step: every damper sent is a multiple of it.
-DAMPER_STEP = 5
 
 # A set-point the aircon hasn't echoed is sent again once this long has
 # passed, and given up after this many sends until the set-point wanted
@@ -149,7 +147,10 @@ class RoomControlRunner:
         self._unsubscribe: list[Callable[[], None]] = []
         self._listeners: list[Callable[[], None]] = []
         self._seen: dict[int, int] = {}  # each controlled zone's damper at the last tick
-        self._sent: dict[int, int] = {}  # the damper last sent to a zone, until the zone changes
+        # The damper last sent to a zone, until a fresh status settles it (#71),
+        # and the zone's status in hand when that send went out.
+        self._sent: dict[int, int] = {}
+        self._sent_over: dict[int, object] = {}
         self._hold_until: dict[int, float] = {}  # manual hold, by zone id
         self._send_failing = False
         # Set-point control (#25). `_desired` is the set-point room control
@@ -365,7 +366,11 @@ class RoomControlRunner:
     def _held_zones(self, now: float) -> set[int]:
         """Watch each controlled zone's damper. A change the runner didn't
         send came from the console or the app: while the switch is on, the
-        zone is held for the manual hold time. Returns the zones held now."""
+        zone is held for the manual hold time. Returns the zones held now.
+
+        A zone status that arrived after a send and doesn't show it means the
+        send didn't take (#71): its record goes, so a later change to that
+        damper is a manual one."""
         groups = self.client.groups_by_id
         for zone_id in self.settings.controlled_zones:
             group = groups.get(zone_id)
@@ -374,14 +379,22 @@ class RoomControlRunner:
             damper = group.status.damp
             seen = self._seen.get(zone_id)
             self._seen[zone_id] = damper
+            sent_over = self._sent_over.get(zone_id)
+            if sent_over is not None and group.status is not sent_over and damper != self._sent.get(zone_id):
+                self._forget_send(zone_id)
             if seen is None or damper == seen:
                 continue
-            if damper == self._sent.pop(zone_id, None):
+            if damper == self._forget_send(zone_id):
                 continue  # the controller echoing the runner's own change
             if self.enabled:
                 self._hold_until[zone_id] = now + self.settings.manual_hold
         self._hold_until = {z: until for z, until in self._hold_until.items() if until > now}
         return {z for z in self._hold_until if z in groups and z in self.settings.controlled_zones}
+
+    def _forget_send(self, zone_id: int) -> int | None:
+        """Drop a zone's send record. Returns the damper it held."""
+        self._sent_over.pop(zone_id, None)
+        return self._sent.pop(zone_id, None)
 
     def _send_damper(self, zone: Zone, damper: int) -> bool:
         """Send one zone's new damper, as `_damper_to_send` gives it. Only
@@ -392,6 +405,7 @@ class RoomControlRunner:
         if value == zone.damper or self._sent.get(zone.zone_id) == value:
             return False
         group = self.client.groups_by_id[zone.zone_id]
+        self._forget_send(zone.zone_id)
         self._sent[zone.zone_id] = value
         self.hass.async_create_task(
             self._async_set_damp(zone.zone_id, group, value),
@@ -404,12 +418,17 @@ class RoomControlRunner:
         send usually doesn't reach the controller, so its record goes and a
         change to that value is a manual change. If it did reach it, its echo
         starts a hold: the fail-safe outcome. The record goes only if it still
-        holds this send's value: a newer send to the zone keeps its own."""
+        holds this send's value: a newer send to the zone keeps its own.
+
+        The zone's status in hand as the send goes out is kept with the
+        record: a status after it is one that could show the send (#71)."""
+        if self._sent.get(zone_id) == value:
+            self._sent_over[zone_id] = group.status
         try:
             await group.set_damp(value)
         except Exception as err:
             if self._sent.get(zone_id) == value:
-                del self._sent[zone_id]
+                self._forget_send(zone_id)
             if self._send_failing:
                 _LOGGER.debug("Room control could not set a zone damper: %s", err)
             else:

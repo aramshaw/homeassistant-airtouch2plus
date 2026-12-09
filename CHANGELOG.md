@@ -5,6 +5,8 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 ## [Unreleased]
 
 ### Fixed
+- **A damper change you make to the value room control last sent now holds the zone, when that send didn't take** (#71). Before, room control treated any later move of the zone to that value as its own change, until the damper next changed. So if a send went through but the controller didn't apply it, for example because the zone turned off at the same moment, setting that damper by hand started no manual hold, and room control could move it away. Now, once a zone status after the send shows another damper, the send no longer counts, and your change to that value holds the zone for the "manual change wins for" time.
+- **A zone's reason no longer reads `adjusted` while its suggested damper shows no change** (#72). Before, a damper step that wasn't a multiple of 5 let room control's working round differently from the damper it sends, so the dashboard could show `adjusted` with no change suggested. Now the damper step setting goes from 5 to 25 in 5s, and a step saved before that isn't a multiple of 5 counts as the nearest one (at least 5), so existing setups keep working and the reason reads `within_step`.
 - **A zone-names reply that includes a zone the controller doesn't report no longer stops the other zones getting their names** (#43). Before, if the controller held a name for a zone it didn't list in its status, for example a slot for a zone that isn't installed, the zones after it kept their default "Group <n>" names and the names were asked for again every 30 seconds with the same result. Now that name is skipped, the rest are applied and the request stops.
 
 ### Changed

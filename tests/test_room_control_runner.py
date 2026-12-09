@@ -1395,6 +1395,31 @@ def test_a_status_already_in_hand_when_the_send_went_out_keeps_its_record(tracke
     assert sys.runner.zones[1].reason.value != "manual_hold"
 
 
+@pytest.mark.parametrize("older_out_first", [True, False], ids=["older_out_first", "newer_queued_first"])
+def test_a_status_before_a_newer_send_goes_out_keeps_the_newer_record(tracker, older_out_first):
+    """Two sends to one zone: a status after the older one went out, but
+    before the newer one does, can't show the newer one."""
+    sys = make_active()  # Room A at its target: the runner wants no change
+    pending = hold_sends(sys)
+    zone = SimpleNamespace(zone_id=1, damper=50)
+    sys.runner._send_damper(zone, 85)
+    if older_out_first:
+        run_send(sys, pending[0], fail=False)
+    sys.runner._send_damper(zone, 90)
+    if not older_out_first:
+        run_send(sys, pending[0], fail=False)
+    report_status(sys)  # still at 50
+    sys.clock.now += 60
+    tracker.fire_timer()
+
+    run_send(sys, pending[1], fail=False)
+    set_damper(sys, 1, 90)  # the newer send's echo
+    sys.clock.now += 60
+    tracker.fire_timer()
+
+    assert sys.runner.zones[1].reason.value != "manual_hold"
+
+
 # Issue #24 AC6: no zone is turned on or off
 
 

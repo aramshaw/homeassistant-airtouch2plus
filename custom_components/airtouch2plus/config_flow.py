@@ -36,7 +36,7 @@ TUNING_RANGES: dict[str, tuple[float, float, float | str]] = {
     "ki_heat": (0, 1, "any"),
     "deadband": (0, 3, 0.1),
     "min_interval": (0, 3600, 1),
-    "step": (1, 25, 1),
+    "step": (5, 25, 5),  # multiples of the controller's 5% (#71)
     "zone_min": (0, 100, 5),
     "airflow_floor": (0, 1000, 5),
     "stale_after": (60, 86400, 1),
