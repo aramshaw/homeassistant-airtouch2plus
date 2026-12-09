@@ -109,7 +109,10 @@ class Zone:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """One tick's inputs. `now` is monotonic seconds.
+    """One tick's inputs. `now` is wall-clock (epoch) seconds.
+
+    It must be on the same clock as `Zone.reported_at`, so the two compare
+    correctly.
 
     `other_dampers` holds the damper % of every zone that is on but not
     controlled here; they count towards the airflow floor.
