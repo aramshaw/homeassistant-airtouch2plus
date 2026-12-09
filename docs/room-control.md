@@ -76,8 +76,8 @@ Without a spill zone, the extra air goes into a room that may already be at its 
 
 - Pick it in the tuning settings: any zone, with a room sensor or not, such as a hallway or living area that can take extra air. It is "No spill zone" until you pick one.
 - While it is on, the airflow floor opens the spill zone first, up to fully open, and only then the controlled zones as above.
-- A spill zone without a room sensor goes back to its own damper once the floor no longer needs the extra air. Room control only ever adds the floor's opening to it. Its own damper is kept across a restart or reload, unless its damper was changed meanwhile. If you change its damper by hand, that becomes its own damper, and with the switch on room control leaves it alone for the "manual change wins for" time.
-- If you pick another spill zone, or none, while the floor holds one open, the old one goes back to its own damper once the switch is on and a fresh status has arrived. If its damper was changed in the meantime, it keeps that one.
+- A spill zone without a room sensor goes back to its own damper once the floor no longer needs the extra air, while the switch is on and the zone is on. Room control only ever adds the floor's opening to it. Its own damper is kept until the zone shows it again: with the switch off, and across a restart or reload, unless its damper was changed meanwhile. If the zone's next status doesn't show the damper sent, it is sent again. If you change its damper by hand, that becomes its own damper, and with the switch on room control leaves it alone for the "manual change wins for" time.
+- If you pick another spill zone, or none, while the floor holds one open, the old one goes back to its own damper the same way: once the switch is on, a fresh status has arrived and the zone is on, and again if it didn't take. If its damper was changed in the meantime, it keeps that one.
 - While the spill zone is off, or within that time, the floor opens the controlled zones as it would without one.
 
 While the floor is opening dampers, the set-point can also move past where it started: see [How the set-point moves](#how-the-set-point-moves).

@@ -425,23 +425,27 @@ class RoomControlRunner:
 
     def _watched_zones(self) -> set[int]:
         """The zones whose dampers room control may send: the controlled
-        zones and the spill zone (#93)."""
-        watched = set(self.settings.controlled_zones)
+        zones, the spill zone and any former spill zone still to go back
+        (#93). Watching one applies #71's rule to its sends: a send a fresh
+        status doesn't show didn't take, and goes again."""
+        watched = set(self.settings.controlled_zones) | set(self._spill_returns)
         if self.settings.spill_zone is not None:
             watched.add(self.settings.spill_zone)
         return watched
 
     def _return_former_spill_zones(self, controlling: bool) -> None:
         """A former spill zone the floor left open goes back to its own
-        damper (#93) while room control is controlling. At any damper but
-        the floor's opening it is back, or was changed by hand and keeps that
-        damper: either way it is done with, and nothing more is sent to it."""
+        damper (#93) while room control is controlling and the zone is on,
+        as the spill zone does. At any damper but the floor's opening it is
+        back, or was changed by hand and keeps that damper: either way it is
+        done with, and nothing more is sent to it."""
         groups = self.client.groups_by_id
         for zone_id, (own, opening) in list(self._spill_returns.items()):
-            damper = groups[zone_id].status.damp
+            group = groups[zone_id]
+            damper = group.status.damp
             if damper not in opening:
                 del self._spill_returns[zone_id]
-            elif controlling:
+            elif controlling and group.is_on():
                 self._send_zone_damper(zone_id, damper, own)
 
     def _held_zones(self, now: float) -> set[int]:

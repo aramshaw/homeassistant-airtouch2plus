@@ -136,7 +136,7 @@ class ZoneState:
     """What a zone carries between ticks. `integral` is None while paused.
     `floor_raised` marks the zone the airflow floor holds up (#75).
     `spill_base` is an uncontrolled spill zone's own damper while the floor
-    holds it further open (#93)."""
+    holds it further open, kept until the zone reports it again (#93)."""
 
     integral: float | None = None
     last_tick: float | None = None
@@ -343,9 +343,12 @@ def tick(
 
     recommendations: dict[int, Recommendation] = {}
     if spill_alone and aircon_pause is None:
-        # It goes back to its own damper once the floor no longer needs the opening.
+        # It goes back to its own damper once the floor no longer needs the
+        # opening. Its own damper is kept until the zone reports it: the send
+        # may not go out (switch off) or may not take.
         value = proposed.pop(spill)
-        new_state[spill] = replace(new_state[spill], spill_base=base if value > base else None)
+        back = value == base and snapshot.spill_damper == base
+        new_state[spill] = replace(new_state[spill], spill_base=None if back else base)
         if value != snapshot.spill_damper:
             recommendations[spill] = Recommendation(spill, value, Reason.AIRFLOW_FLOOR)
     for zone in snapshot.zones:
