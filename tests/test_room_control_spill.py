@@ -105,11 +105,18 @@ def test_a_fully_open_spill_zone_leaves_the_rest_to_the_usual_rule():
 
 def test_an_uncontrolled_spill_zone_goes_back_to_its_own_damper():
     """Its own damper was 50; the floor holds it at 60. Another zone opens and
-    the floor needs nothing: it goes back to 50, not to the lowest setting."""
+    the floor needs nothing: it goes back to 50, not to the lowest setting.
+    Its own damper is kept until the zone reports it: the send may not go
+    (switch off) or may not take."""
     state = {3: ZoneState(spill_base=50)}
     recs, after = tick(snap(zone(1, LOW, 20.0), other_dampers=(100,), spill_zone=3, spill_damper=60), state, CONFIG)
 
     assert recs[3].damper == 50
+    assert after[3].spill_base == 50
+
+    recs, after = tick(snap(zone(1, LOW, 20.0), other_dampers=(100,), spill_zone=3, spill_damper=50), after, CONFIG)
+
+    assert 3 not in recs
     assert after[3].spill_base is None
 
 
@@ -621,6 +628,83 @@ def test_a_former_spill_zone_waits_for_the_switch_and_stays_saved():
     tick_after(sys)
 
     assert damper_sends(sys, SPILL) == [LOW]
+
+
+def set_power(sys, zone_id, power):
+    group = sys.client.groups_by_id[zone_id]
+    group.status = SimpleNamespace(**{**vars(group.status), "power": power})
+
+
+def test_a_former_spill_zone_waits_while_it_is_off():
+    sys = spill_system(spill_zone=None, spill_power=GroupPower.OFF, spill_damp=50,
+                       saved=saved_with_the_spill_zone_open())
+    tick_after(sys)
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == []
+
+    set_power(sys, SPILL, GroupPower.ON)
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == [LOW]
+
+
+def test_a_former_spill_zone_return_that_did_not_take_is_sent_again():
+    """Sent 30; the zone's next status still shows 50 (#71): it is sent again."""
+    sys = spill_system(spill_zone=None, spill_damp=50, saved=saved_with_the_spill_zone_open())
+    tick_after(sys)
+    report_status(sys)  # a fresh status, still at 50
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == [LOW, LOW]
+
+
+def test_restored_with_the_switch_off_the_spill_zone_waits_for_the_switch():
+    """Restored with the switch off, the floor holding the spill zone at 50
+    over its own 30. The floor stops needing it while the switch is off:
+    nothing is sent, and its own damper is kept, then sent once it is on."""
+    sys = spill_system(spill_damp=50, saved=saved_with_the_spill_zone_open(), switch="off")
+    set_damper(sys, 3, 100)
+    tick_after(sys)
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == []
+    assert sys.switch.extra_restore_state_data.as_dict()["spill"] == SAVED_SPILL
+
+    sys.runner.set_enabled(True)
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == [LOW]
+
+
+def test_switched_off_while_the_floor_holds_it_the_spill_zone_keeps_its_own_damper():
+    sys = spill_system()
+    open_the_spill_zone(sys)
+    sys.runner.set_enabled(False)
+    set_damper(sys, 3, 100)
+    tick_after(sys)
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == [50]
+    assert sys.switch.extra_restore_state_data.as_dict()["spill"] == SAVED_SPILL
+
+    sys.runner.set_enabled(True)
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == [50, LOW]
+
+
+def test_a_spill_zone_return_that_did_not_take_is_sent_again():
+    """Sent its own 30; its next status still shows 50 (#71). It keeps its
+    own damper until it reports it, so 30 is sent again."""
+    sys = spill_system()
+    open_the_spill_zone(sys)
+    set_damper(sys, 3, 100)
+    tick_after(sys)
+    report_status(sys)  # a fresh status, still at 50
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == [50, LOW, LOW]
 
 
 @pytest.mark.parametrize("switch", ["on", "off"])
