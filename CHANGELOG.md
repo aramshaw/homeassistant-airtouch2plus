@@ -4,6 +4,8 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [0.6.5.1] - 2026-12-09
+
 ### Added
 - **You can pick a spill zone for the airflow floor, and room control now lifts the set-point past where it started while the floor overcools** (#93). Before, when only a few zones were on and the rooms were at their targets, the airflow floor held a room's damper open to protect the aircon. That room got most of the air and ran a degree or more past its target for hours, while the aircon kept working to a set-point every room was already past. Now the tuning page has a Spill zone setting: the floor opens that zone first, and a spill zone without a room sensor goes back to its own damper once the extra air isn't needed. Its own damper is kept until the zone is back at it, with the switch off and across a restart or reload, and a zone you stop using as the spill zone goes back to its own damper too. While the spill zone is off, or with none picked, the floor works as before. And while the floor is opening dampers, every room is at its target or past it the comfortable way, and every room's damper is at or below 80%, room control moves the set-point a step warmer (cooling) or cooler (heating) every 20 minutes, up to the furthest-move limit, with the reason `spill_lift`. A room going short brings it back as usual, and turning the switch off still sends the starting set-point back.
 
