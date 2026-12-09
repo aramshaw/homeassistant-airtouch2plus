@@ -24,12 +24,23 @@ setting: the three-zone houses cover that (#75).
 #76 AC1 "hot afternoon: once settled, the set-point stays on one value" -> closed loop (four and three zones)
 #76 AC2 "each room within a stated, documented band" -> closed loop (assert_comfortable_from; docs/room-control.md)
 #76 AC3 "vents first, step limits and return to baseline still hold" -> the shared assertions, every scenario
+
+#93 AC6 "two-zone night with the floor active: the set-point lifts, then the floor room's overcooling falls"
+    -> closed loop (test_a_two_zone_night_lifts_the_set_point_and_the_floor_room_warms_back)
+#93 "the same night with an uncontrolled spill zone: the floor opens it first, the lift still settles"
+    -> closed loop (test_a_two_zone_night_with_a_spill_zone_opens_it_first_and_lifts)
+#93 AC5 "switching off still restores the starting point after a lift" -> closed loop
+#93 "#76's hot afternoons still settle; #74's vents-first assertions still hold" -> the existing scenarios,
+    with assert_lift_rule added: every move past the baseline follows the lift rule
+#93 the evening with only controlled zones open now lifts past the baseline once it is back there
+    (test_with_only_controlled_zones_open_the_set_point_returns_to_baseline, changed)
 """
 import time
 
 import pytest
 from sim_house import House, Room
 
+from custom_components.airtouch2plus import room_control as rc
 from custom_components.airtouch2plus.room_control import Config
 
 CONFIG = Config()
@@ -73,7 +84,8 @@ def run_house(rooms, minutes, **kwargs):
     """Run a scenario; fails if it takes a second or more of real time."""
     on_minute = kwargs.pop("on_minute", None)
     started = time.perf_counter()
-    house = House(rooms, setpoint=BASELINE, config=kwargs.pop("config", CONFIG), **kwargs)
+    setpoint = kwargs.pop("setpoint", BASELINE)
+    house = House(rooms, setpoint=setpoint, config=kwargs.pop("config", CONFIG), **kwargs)
     house.run(minutes, on_minute)
     assert time.perf_counter() - started < 1.0
     return house
@@ -88,6 +100,11 @@ def setpoint_moves(house):
     return [r for r in house.history if r.setpoint_sent is not None]
 
 
+def sensed(house):
+    """The zones with a room sensor: the rooms room control controls."""
+    return [z for z, room in house.rooms.items() if room.target is not None]
+
+
 # Shared assertions
 
 
@@ -97,7 +114,7 @@ def assert_vents_first(house):
         if record.setpoint_sent < record.setpoint:
             assert any(
                 record.dampers[z] >= 100 and demand(house, record, z) > CONFIG.short_threshold
-                for z in house.rooms
+                for z in sensed(house)
             ), f"set-point moved down at minute {record.minute} with no short room fully open"
 
 
@@ -115,22 +132,38 @@ def assert_step_rules(house, baseline=BASELINE):
 
 def floor_need(record, zone_id):
     """The damper the airflow floor needs from one zone, given the other
-    zones' dampers in the record (#75). Every zone in these houses is controlled."""
+    zones' dampers in the record, controlled or not (#75). Every zone in these houses is on."""
     others = sum(damper for z, damper in record.dampers.items() if z != zone_id)
     return -(-(CONFIG.airflow_floor - others) // CONFIG.step) * CONFIG.step
 
 
-def assert_move_back_only_when_satisfied(house):
-    """A move back up needs every room more than the short threshold cooler
-    than its target (#76), its damper near the lowest setting or no higher
-    than the airflow floor needs it (#75)."""
+def assert_move_back_only_when_satisfied(house, baseline=BASELINE):
+    """A move back up towards the baseline needs every room more than the
+    short threshold cooler than its target (#76), its damper near the lowest
+    setting or no higher than the airflow floor needs it (#75). A move up
+    from the baseline or past it is a lift: see assert_lift_rule."""
     for record in setpoint_moves(house):
-        if record.setpoint_sent > record.setpoint:
+        if record.setpoint < record.setpoint_sent <= baseline:
             assert all(
                 demand(house, record, z) < -CONFIG.short_threshold - 1e-9
                 and record.dampers[z] <= max(NEAR_MINIMUM, floor_need(record, z))
-                for z in house.rooms
+                for z in sensed(house)
             ), f"set-point moved back at minute {record.minute} with a room not satisfied"
+    assert_lift_rule(house, baseline)
+
+
+def assert_lift_rule(house, baseline=BASELINE):
+    """A move up from the baseline or past it (#93) needs every room at or
+    below its target with its damper at or below the headroom, and the zones
+    that are on adding up to less than one step over the airflow floor."""
+    for record in setpoint_moves(house):
+        if record.setpoint_sent > record.setpoint >= baseline:
+            assert all(
+                demand(house, record, z) <= 1e-9 and record.dampers[z] <= rc.HEADROOM
+                for z in sensed(house)
+            ), f"set-point lifted at minute {record.minute} with a room warm or without headroom"
+            assert sum(record.dampers.values()) < CONFIG.airflow_floor + CONFIG.step, (
+                f"set-point lifted at minute {record.minute} with the floor adding no opening")
 
 
 def assert_no_hunting(house, setpoints_per_hour=3, dampers_per_hour=6):
@@ -156,7 +189,7 @@ def assert_comfortable_from(house, minute, cooler=1.0):
     """From `minute` on, no room more than the short threshold warmer than its
     target (#76), and none more than `cooler` °C cooler (None: no limit)."""
     for record in house.history[minute:]:
-        for zone_id in house.rooms:
+        for zone_id in sensed(house):
             off = demand(house, record, zone_id)
             assert off <= CONFIG.short_threshold and (cooler is None or off >= -cooler), (
                 f"zone {zone_id} at minute {record.minute}: {record.temperatures[zone_id]} °C")
@@ -252,12 +285,18 @@ def test_with_only_controlled_zones_open_the_set_point_returns_to_baseline():
     """#75: three zones and nothing else open. Once the load drops, the rooms
     are satisfied with every damper at the lowest setting but one, which the
     airflow floor holds up. The set-point still returns to the baseline, and
-    the floor keeps holding up the same zone instead of swapping zones."""
+    the floor keeps holding up the same zone instead of swapping zones.
+
+    #93: back at the baseline, every room is below its target and the floor
+    is still adding opening, so the set-point lifts past it, no further than
+    the furthest-move limit."""
     evening = 4 * HOUR
     house = run_house(three_alike_rooms(), 10 * HOUR, outside=lambda minute: 36.0 if minute < evening else 20.0)
 
-    assert min(r.setpoint for r in house.history) < BASELINE
-    assert house.history[-1].setpoint == BASELINE
+    lowest = min(range(len(house.history)), key=lambda i: house.history[i].setpoint)
+    assert house.history[lowest].setpoint < BASELINE
+    assert any(r.setpoint == BASELINE for r in house.history[lowest:]), "never back at the baseline"
+    assert house.history[-1].setpoint == BASELINE + CONFIG.max_offset
     assert_vents_first(house)
     assert_step_rules(house)
     assert_move_back_only_when_satisfied(house)
@@ -335,3 +374,79 @@ def test_room_control_sends_nothing_but_dampers_and_the_set_point(scenario):
 
     commands = {name for name, _ in house.client.commands}
     assert commands <= {"set_damp", "set_setpoint"}
+
+
+# #93: a mild night with two zones open. The rooms run cooler than the
+# set-point (return air reads 2 °C warmer than them), so at the starting point
+# both are below target, their dampers close, and the airflow floor holds one
+# open: that room gets most of the air and runs about 1 °C cool.
+
+NIGHT_BASELINE = 24
+
+
+def night_rooms(spill_room=False):
+    rooms = [Room(1, "Room A", 23.0, 23.0), Room(2, "Room B", 23.0, 23.0)]
+    if spill_room:
+        rooms.append(Room(3, "Room C", None, 23.0, damper=30))  # no room sensor
+    return rooms
+
+
+def run_night(rooms, minutes=8 * HOUR, **kwargs):
+    return run_house(rooms, minutes, setpoint=NIGHT_BASELINE, outside=lambda minute: 26.0,
+                     return_offset=2.0, **kwargs)
+
+
+def lifts(house):
+    return [r for r in setpoint_moves(house) if r.setpoint_sent > r.setpoint >= NIGHT_BASELINE]
+
+
+def assert_lifts_then_settles(house):
+    """The set-point lifts past the starting point, the rooms the floor
+    overcooled warm back to within the short threshold of their targets, and
+    the set-point settles."""
+    first = lifts(house)
+    assert first, "the set-point never lifted"
+    before = house.history[first[0].minute - 1]
+    assert min(demand(house, before, z) for z in (1, 2)) <= -0.9, "no room was overcooled before the lift"
+    assert_comfortable_from(house, 4 * HOUR, cooler=CONFIG.short_threshold)
+    assert house.history[-1].setpoint > NIGHT_BASELINE
+    assert_settled_from(house, 4 * HOUR)
+    assert_vents_first(house)
+    assert_step_rules(house, baseline=NIGHT_BASELINE)
+    assert_move_back_only_when_satisfied(house, baseline=NIGHT_BASELINE)
+    assert_no_hunting(house)
+
+
+def test_a_two_zone_night_lifts_the_set_point_and_the_floor_room_warms_back():
+    house = run_night(night_rooms())
+
+    assert lifts(house), "the set-point never lifted"
+    first = lifts(house)[0]
+    held = max((1, 2), key=lambda z: first.dampers[z])
+    assert first.dampers[held] > NEAR_MINIMUM, "the floor held no zone open"
+    assert_lifts_then_settles(house)
+
+
+def test_a_two_zone_night_with_a_spill_zone_opens_it_first_and_lifts():
+    """Room C has no room sensor and is the spill zone: the floor opens it,
+    not a room, and gives it back its own damper once the rooms open up."""
+    house = run_night(night_rooms(spill_room=True), spill_zone=3)
+
+    after = [{**r.dampers, **r.dampers_sent} for r in house.history]  # once the tick's sends land
+    opened = [d for d in after if d[3] > 30]
+    assert opened, "the floor never opened the spill zone"
+    assert all(d[1] <= 30 and d[2] <= 30 for d in opened), "the floor opened a room with the spill zone open"
+    assert house.history[-1].dampers[3] == 30
+    assert_lifts_then_settles(house)
+
+
+def test_switching_off_after_a_lift_restores_the_starting_point():
+    house = run_night(night_rooms(), minutes=0)
+    while not lifts(house):
+        assert house.minute < 4 * HOUR, "the set-point never lifted"
+        house.step()
+
+    house.runner.set_enabled(False)
+    house.step()
+
+    assert house.history[-1].setpoint_sent == NIGHT_BASELINE

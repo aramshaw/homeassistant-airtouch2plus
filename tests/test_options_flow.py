@@ -15,6 +15,10 @@ AC9 "gate passes" -> the gate itself
 
 Issue #71 item 4 "the tuning page offers the damper step in 5s only" -> unit (the form's selector)
 Issue #71 item 4 "a saved step of 3 reads as 5" -> unit (pure function, and through the form)
+
+Issue #93 AC1 "a spill zone can be chosen in the tuning settings, with help text; none keeps today's
+    behaviour" -> unit (the form's selector lists every zone and none; saving, reopening, reading the
+    options; help text through test_every_tuning_field_has_help_text)
 """
 import asyncio
 import json
@@ -41,7 +45,10 @@ from custom_components.airtouch2plus.room_control import (
     config_from_options,
 )
 
-TUNING_KEYS = {f.name for f in fields(Config)} | {CONF_MANUAL_HOLD}
+# The spill zone's key and "no spill zone" value as stored in the entry's options (#93).
+CONF_SPILL_ZONE = "spill_zone"
+SPILL_NONE = "none"
+TUNING_KEYS = {f.name for f in fields(Config)} | {CONF_MANUAL_HOLD, CONF_SPILL_ZONE}
 
 
 def group(zone_id, name):
@@ -169,7 +176,7 @@ def tuning_strings():
 def test_every_tuning_field_has_help_text():
     for name, tuning in tuning_strings():
         help_text = tuning.get("data_description", {})
-        assert set(help_text) == set(config_flow.TUNING_RANGES), name
+        assert set(help_text) == set(config_flow.TUNING_RANGES) | {CONF_SPILL_ZONE}, name
         assert all(text.strip() for text in help_text.values()), name
 
 
@@ -354,6 +361,48 @@ def test_a_saved_damper_step_reads_as_the_nearest_multiple_of_5(saved, step):
 def test_reopening_with_a_saved_step_of_3_shows_5():
     """The form opens on a value it accepts, so saving it unchanged works."""
     assert shown(form_fields(tuning_form({"step": 3}))["step"]) == 5
+
+
+# Issue #93: the spill zone
+
+
+def spill_field(options=None):
+    form = tuning_form(options)
+    marker = form_fields(form)[CONF_SPILL_ZONE]
+    return marker, form["data_schema"].schema[marker]
+
+
+def test_the_tuning_page_offers_every_zone_or_none_as_the_spill_zone():
+    marker, selector = spill_field()
+    options = selector.config["options"]
+
+    assert [option["value"] for option in options] == [SPILL_NONE, "0", "1", "2"]
+    assert [option["label"] for option in options[1:]] == ["Lounge", "Study", "Group 2"]
+    assert shown(marker) == SPILL_NONE  # never saved: no spill zone
+
+
+def test_reopening_shows_the_saved_spill_zone():
+    marker, _ = spill_field({CONF_SPILL_ZONE: "1"})
+
+    assert shown(marker) == "1"
+
+
+def test_a_saved_spill_zone_the_controller_no_longer_reports_shows_none():
+    marker, _ = spill_field({CONF_SPILL_ZONE: "7"})
+
+    assert shown(marker) == SPILL_NONE
+
+
+@pytest.mark.parametrize("chosen, spill_zone", [("1", 1), (SPILL_NONE, None)])
+def test_saving_stores_the_spill_zone(chosen, spill_zone):
+    result = save(options_flow(), {"Lounge target": 22.0, "Study target": 22.0, "Group 2 target": 22.0},
+                  tuning_input(**{CONF_SPILL_ZONE: chosen}))
+
+    assert config_from_options(result["data"]).spill_zone == spill_zone
+
+
+def test_no_saved_spill_zone_means_none():
+    assert config_from_options({}).spill_zone is None
 
 
 # Issue #25: more responsive supervisor defaults; a saved value is kept as it is

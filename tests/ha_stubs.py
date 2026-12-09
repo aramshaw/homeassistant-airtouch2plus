@@ -218,6 +218,11 @@ class NumberSelectorMode(enum.StrEnum):
     SLIDER = "slider"
 
 
+class SelectSelectorMode(enum.StrEnum):
+    DROPDOWN = "dropdown"
+    LIST = "list"
+
+
 def install() -> None:
     """Register the stand-ins, unless the real Home Assistant is importable."""
     try:
@@ -257,7 +262,9 @@ def install() -> None:
     _module("homeassistant.helpers.selector",
             EntitySelector=type("EntitySelector", (_Selector,), {}), EntitySelectorConfig=dict,
             NumberSelector=type("NumberSelector", (_Selector,), {}), NumberSelectorConfig=dict,
-            NumberSelectorMode=NumberSelectorMode)
+            NumberSelectorMode=NumberSelectorMode,
+            SelectSelector=type("SelectSelector", (_Selector,), {}), SelectSelectorConfig=dict,
+            SelectSelectorMode=SelectSelectorMode)
     _module("voluptuous", Optional=Optional, Required=Required, Schema=Schema, UNDEFINED=UNDEFINED)
     _module("homeassistant.helpers.device_registry", async_get=lambda hass: None)
     _module("homeassistant.helpers.entity", DeviceInfo=dict)
