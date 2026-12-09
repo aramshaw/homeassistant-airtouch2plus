@@ -4,6 +4,9 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Fixed
+- **A zone-names reply that includes a zone the controller doesn't report no longer stops the other zones getting their names** (#43). Before, if the controller held a name for a zone it didn't list in its status, for example a slot for a zone that isn't installed, the zones after it kept their default "Group <n>" names and the names were asked for again every 30 seconds with the same result. Now that name is skipped, the rest are applied and the request stops.
+
 ### Changed
 - **The README now says room control is optional, and has an Upgrading section.** Before, room control led the README and nothing said you could use the integration without room sensors, or that upgrading leaves room control off. Now the Room control section opens by saying it is optional and off until you pick a sensor and turn the switch on, and a new Upgrading section covers moving from 0.4.x: each zone's controls move onto the aircon device, entity IDs don't change, and automations that target a zone's device need updating.
 

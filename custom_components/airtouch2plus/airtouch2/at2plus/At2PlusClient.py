@@ -235,7 +235,11 @@ class At2PlusClient:
             elif subheader.sub_type == ExtendedMessageSubType.GROUP_NAME:
                 group_names_subdata = message.data_buffer.read_remaining()
                 for id, name in group_names_from_subdata(group_names_subdata).items():
-                    self.groups_by_id[id]._update_name(name)
+                    group = self.groups_by_id.get(id)
+                    if group is None:
+                        _LOGGER.debug(f"Ignoring name for unknown zone id {id}")
+                        continue
+                    group._update_name(name)
                 self._names_needed = False
             elif subheader.sub_type == ExtendedMessageSubType.ERROR:
                 # NYI
