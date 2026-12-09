@@ -292,6 +292,28 @@ def test_stale_sensor_pauses(reported_at, temperature):
     assert recs[1].reason is Reason.SENSOR_STALE
 
 
+# Issue #89: AC1 "zone off with a stale sensor pauses as zone_off" -> unit (locks in existing order)
+#            AC2 "reading exactly stale_after old is usable, one second older is stale" -> unit
+#            AC3 "gate passes" -> the gate itself
+
+
+def test_a_zone_that_is_off_with_a_stale_sensor_pauses_as_zone_off():
+    now = CONFIG.stale_after + 1
+    z = Zone(zone_id=1, on=False, damper=50, temperature=26.0, reported_at=0.0, target=22.0)
+    recs, _ = tick(snap(z, now=now), {}, CONFIG)
+    assert recs[1].reason is Reason.ZONE_OFF
+
+
+def test_a_reading_exactly_stale_after_old_is_not_stale():
+    now = 10 * 3600.0
+    assert not rc.sensor_stale(26.0, now - CONFIG.stale_after, now, CONFIG)
+
+
+def test_a_reading_one_second_older_than_stale_after_is_stale():
+    now = 10 * 3600.0
+    assert rc.sensor_stale(26.0, now - CONFIG.stale_after - 1, now, CONFIG)
+
+
 # Issue #68: AC1 "3 h old, unchanged value is not stale by default" -> unit
 #            AC2 "no temperature (unavailable, unknown, not a number) is stale" -> unit
 #            AC3 "silent for over 6 h is stale by default" -> unit
