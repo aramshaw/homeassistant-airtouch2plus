@@ -30,12 +30,14 @@ from test_room_control_runner import (
     FakeGroup,
     FakeHass,
     FakeStates,
+    _restored_with,
     damper_sends,
     echo,
     report_status,
     set_damper,
 )
 
+from custom_components.airtouch2plus import switch as switch_platform
 from custom_components.airtouch2plus.room_control import (
     Aircon,
     Config,
@@ -176,6 +178,26 @@ def test_the_lift_waits_the_satisfied_time():
     assert out[-1][1].reason is Reason.HOLDING
 
 
+def test_the_lift_waits_a_full_satisfied_time_of_its_own_conditions():
+    """Every room more than the short threshold cool, with the floor adding
+    nothing, until 5 minutes before the satisfied time: the strict satisfied
+    rule's timer runs. Then the lift's conditions: the lift waits a full
+    satisfied time from when they started, not the satisfied rule's."""
+    start = SATISFIED_TIME - 5 * 60
+    state, setpoint, out = SetpointState(), 24, []
+    for i in range(int((start + SATISFIED_TIME) // 60) + 1):
+        now = i * 60.0
+        if now < start:
+            zones, other_dampers = [zone(1, LOW, 21.0, now=now), zone(2, LOW, 21.0, now=now)], (100,)
+        else:
+            zones, other_dampers = overcooled(now), ()
+        rec, state = supervise(snap(*zones, now=now, other_dampers=other_dampers), setpoint, 24, state, CONFIG)
+        out.append((now, rec))
+        setpoint = rec.setpoint or setpoint
+
+    assert moves(out) == [(start + SATISFIED_TIME, 25, Reason.SPILL_LIFT)]
+
+
 def test_heat_lifts_the_set_point_down():
     def zones(now):
         return [zone(1, LOW, 22.2, target=22.0, now=now), zone(2, 70, 23.0, target=22.0, now=now)]
@@ -308,23 +330,31 @@ def test_a_short_room_brings_a_lifted_set_point_back_down():
 SPILL = 2
 
 
-def spill_system(spill_power=GroupPower.ON, spill_zone=SPILL, manual_hold=3600.0):
+def spill_system(spill_power=GroupPower.ON, spill_zone=SPILL, manual_hold=3600.0, spill_damp=LOW,
+                 saved=None, switch="on"):
     """Zone 1 (Room A) is controlled, at its target and the lowest setting.
     Zone 2 is the spill zone, with no room sensor, at 30. Zone 3 has no room
-    sensor either, at 20. 30 + 30 + 20 = 80: under the floor."""
+    sensor either, at 20. 30 + 30 + 20 = 80: under the floor.
+
+    With `saved`, Home Assistant has restarted or reloaded the entry: the
+    switch comes back as `switch`, with the restore data it saved."""
     clock = Clock()
     client = FakeClient()
     FakeAircon(client)
     FakeGroup(client, 1, "Room A", damp=LOW)
-    FakeGroup(client, SPILL, "Hall", damp=LOW, power=spill_power)
+    FakeGroup(client, SPILL, "Hall", damp=spill_damp, power=spill_power)
     FakeGroup(client, 3, "Laundry", damp=20)
     states = FakeStates(clock)
     states.set(ROOM_A, 22.0)
     settings = Settings(zones={1: ZoneSettings(sensor=ROOM_A, target=22.0)}, spill_zone=spill_zone,
                         manual_hold=manual_hold)
     runner = RoomControlRunner(FakeHass(states), client, settings, clock=clock)
-    runner.set_enabled(True)
-    sys = SimpleNamespace(clock=clock, client=client, states=states, runner=runner)
+    room_control = switch_platform.RoomControlSwitch(runner)
+    if saved is None:
+        runner.set_enabled(True)
+    else:
+        _restored_with(room_control, switch, saved)
+    sys = SimpleNamespace(clock=clock, client=client, states=states, runner=runner, switch=room_control)
     report_status(sys)
     return sys
 
@@ -429,3 +459,118 @@ def test_the_spill_zone_keeps_its_own_damper_while_it_is_off():
     tick_after(sys)
 
     assert damper_sends(sys, SPILL) == [50, LOW]
+
+
+def test_a_spill_zone_set_back_by_hand_gets_no_damper_within_the_hold():
+    """The floor opens it to 50, and it is set back to 30 by hand. The floor
+    still needs opening (30 + 30 + 20 = 80): within the manual hold the room
+    opens instead, and the spill zone is sent nothing."""
+    sys = spill_system()
+    open_the_spill_zone(sys)
+    set_damper(sys, SPILL, LOW)
+    tick_after(sys)
+    tick_after(sys, seconds=sys.runner.settings.manual_hold / 2)
+
+    assert damper_sends(sys, SPILL) == [50]
+    assert damper_sends(sys, 1) == [50]
+
+
+# The spill zone's own damper across a restart or a reload. A reload (saving
+# any setting other than a zone target) takes the same path: the switch is
+# added again with the restore data it saved.
+
+
+def saved_with_the_spill_zone_open():
+    """The floor holds the spill zone at 50 over its own 30. Returns what the
+    switch saves."""
+    sys = spill_system()
+    open_the_spill_zone(sys)
+    return sys.switch.extra_restore_state_data.as_dict()
+
+
+SAVED_SPILL = [{"zone": SPILL, "own": LOW, "open": [50]}]
+
+
+def test_the_switch_saves_the_spill_zones_own_damper():
+    assert saved_with_the_spill_zone_open()["spill"] == SAVED_SPILL
+
+
+def test_after_a_restart_or_reload_the_spill_zone_still_gets_its_own_damper_back():
+    sys = spill_system(spill_damp=50, saved=saved_with_the_spill_zone_open())
+    tick_after(sys)
+    set_damper(sys, 3, 100)  # the floor needs nothing
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == [LOW]
+
+
+def test_reload_after_reload_keeps_the_spill_zones_own_damper():
+    saved = saved_with_the_spill_zone_open()
+    for _ in range(3):
+        sys = spill_system(spill_damp=50, saved=saved)
+        tick_after(sys)
+        saved = sys.switch.extra_restore_state_data.as_dict()
+    set_damper(sys, 3, 100)
+    tick_after(sys)
+
+    assert saved["spill"] == SAVED_SPILL
+    assert damper_sends(sys, SPILL) == [LOW]
+
+
+@pytest.mark.parametrize("spill_zone", [SPILL, None], ids=["still_the_spill_zone", "no_longer"])
+def test_a_spill_zone_changed_while_home_assistant_was_down_keeps_its_new_damper(spill_zone):
+    sys = spill_system(spill_zone=spill_zone, spill_damp=60, saved=saved_with_the_spill_zone_open())
+    tick_after(sys)
+    set_damper(sys, 3, 100)
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == []
+
+
+@pytest.mark.parametrize("spill_zone", [None, 3], ids=["no_spill_zone", "another_spill_zone"])
+def test_a_former_spill_zone_goes_back_to_its_own_damper_once(spill_zone):
+    sys = spill_system(spill_zone=spill_zone, spill_damp=50, saved=saved_with_the_spill_zone_open())
+    tick_after(sys)
+    echo(sys)
+    tick_after(sys)
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == [LOW]
+    assert sys.switch.extra_restore_state_data.as_dict()["spill"] == []
+
+
+def test_a_former_spill_zone_waits_for_the_switch_and_stays_saved():
+    sys = spill_system(spill_zone=None, spill_damp=50, saved=saved_with_the_spill_zone_open(), switch="off")
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == []
+    assert sys.switch.extra_restore_state_data.as_dict()["spill"] == SAVED_SPILL
+
+    sys.runner.set_enabled(True)
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == [LOW]
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+def test_a_former_spill_zone_changed_by_hand_is_left_alone(switch):
+    sys = spill_system(spill_zone=None, spill_damp=50, saved=saved_with_the_spill_zone_open(), switch=switch)
+    set_damper(sys, SPILL, 70)
+    tick_after(sys)
+    sys.runner.set_enabled(True)
+    tick_after(sys, seconds=sys.runner.settings.manual_hold + 60)
+
+    assert damper_sends(sys, SPILL) == []
+
+
+@pytest.mark.parametrize("spill", [
+    None, "2", [None], [{"zone": SPILL}], [{"zone": "2", "own": LOW, "open": [50]}],
+    [{"zone": SPILL, "own": True, "open": [50]}], [{"zone": SPILL, "own": LOW, "open": 50}],
+])
+def test_missing_or_bad_saved_spill_data_is_ignored(spill):
+    sys = spill_system(spill_damp=50, saved={**saved_with_the_spill_zone_open(), "spill": spill})
+    tick_after(sys)
+    set_damper(sys, 3, 100)
+    tick_after(sys)
+
+    assert damper_sends(sys, SPILL) == []

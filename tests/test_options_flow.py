@@ -381,6 +381,17 @@ def test_the_tuning_page_offers_every_zone_or_none_as_the_spill_zone():
     assert shown(marker) == SPILL_NONE  # never saved: no spill zone
 
 
+def test_no_spill_zone_is_labelled_from_the_translation_strings():
+    """Zone names come from the controller; the one fixed option's label is
+    in strings.json and en.json, under the selector's translation key."""
+    _, selector = spill_field()
+    key = selector.config["translation_key"]
+    component = Path(config_flow.__file__).parent
+    for name in ("strings.json", os.path.join("translations", "en.json")):
+        strings = json.loads((component / name).read_text(encoding="utf-8"))
+        assert strings["selector"][key]["options"] == {SPILL_NONE: "No spill zone"}, name
+
+
 def test_reopening_shows_the_saved_spill_zone():
     marker, _ = spill_field({CONF_SPILL_ZONE: "1"})
 
