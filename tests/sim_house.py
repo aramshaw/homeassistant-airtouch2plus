@@ -73,6 +73,7 @@ class House:
         min_output: float = 0.06,  # °C per minute, shared between the open rooms
         max_output: float = 0.76,
         span: float = 0.5,  # °C of return air over the set-point for full output
+        spill_zone: int | None = None,
     ) -> None:
         self.rooms = {room.zone_id: room for room in rooms}
         self.setpoint = setpoint
@@ -98,6 +99,7 @@ class House:
             zones={room.zone_id: ZoneSettings(sensor=room.sensor, target=room.target)
                    for room in rooms if room.target is not None},
             manual_hold=manual_hold,
+            spill_zone=spill_zone,
         )
         self.runner = RoomControlRunner(FakeHass(self.states), self.client, settings, clock=self.clock)
         self.runner.set_enabled(True)

@@ -53,6 +53,7 @@ class Reason(Enum):
     AT_LIMIT = "at_limit"
     NO_ROOMS = "no_rooms"
     HOLDING = "holding"
+    SPILL_LIFT = "spill_lift"  # past the baseline, the comfortable way, while the floor holds dampers open (#93)
     # Set by the runner, not by this logic (#24)
     MANUAL_HOLD = "manual_hold"
     WAITING_FOR_STATUS = "waiting_for_status"
@@ -116,23 +117,32 @@ class Snapshot:
 
     `other_dampers` holds the damper % of every zone that is on but not
     controlled here; they count towards the airflow floor.
+
+    `spill_zone` is the zone the airflow floor opens first (#93), while it is
+    on and room control may move it. When it isn't controlled, its damper is
+    `spill_damper`, not in `other_dampers`.
     """
 
     now: float
     aircon: Aircon
     zones: tuple[Zone, ...]
     other_dampers: tuple[int, ...] = ()
+    spill_zone: int | None = None
+    spill_damper: int | None = None
 
 
 @dataclass(frozen=True)
 class ZoneState:
     """What a zone carries between ticks. `integral` is None while paused.
-    `floor_raised` marks the zone the airflow floor holds up (#75)."""
+    `floor_raised` marks the zone the airflow floor holds up (#75).
+    `spill_base` is a spill zone's own damper while the floor holds it
+    further open, for a spill zone that isn't controlled (#93)."""
 
     integral: float | None = None
     last_tick: float | None = None
     last_change: float | None = None
     floor_raised: bool = False
+    spill_base: int | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +181,12 @@ SETPOINT_MAX = 35
 # so is the damper step setting (#71).
 DAMPER_STEP = 5
 
+# The set-point moves the comfortable way (back towards the baseline, or a
+# lift past it) only while every room's damper is at or below this, or no
+# higher than the airflow floor needs it: the dampers then have room to open
+# for the warmer (cooler, heating) air (#93).
+HEADROOM = 80
+
 # Keys in the config entry's options (#22). Tuning values are stored under
 # Config's field names. Defined here, beside the parser, and re-exported by
 # const.py: this module can't import the package.
@@ -178,6 +194,7 @@ CONF_ZONES = "zones"  # {"<zone id>": {CONF_SENSOR: entity id, CONF_TARGET: °C}
 CONF_SENSOR = "sensor"
 CONF_TARGET = "target"
 CONF_MANUAL_HOLD = "manual_hold"  # minutes
+CONF_SPILL_ZONE = "spill_zone"  # a zone id, as a string; absent for none (#93)
 
 
 @dataclass(frozen=True)
@@ -195,6 +212,7 @@ class Settings:
     config: Config = Config()
     zones: Mapping[int, ZoneSettings] = field(default_factory=dict)
     manual_hold: float = 3600.0  # how long a manual change wins over room control
+    spill_zone: int | None = None  # the zone the airflow floor opens first (#93)
 
     @property
     def controlled_zones(self) -> dict[int, ZoneSettings]:
@@ -226,7 +244,11 @@ def config_from_options(options: Mapping) -> Settings:
     manual_hold = (
         float(options[CONF_MANUAL_HOLD]) * 60 if CONF_MANUAL_HOLD in options else Settings.manual_hold
     )
-    return Settings(config=replace(defaults, **tuning), zones=zones, manual_hold=manual_hold)
+    spill = options.get(CONF_SPILL_ZONE)
+    return Settings(
+        config=replace(defaults, **tuning), zones=zones, manual_hold=manual_hold,
+        spill_zone=None if spill in (None, "") else int(spill),
+    )
 
 
 def only_targets_changed(old: Settings, new: Settings) -> bool:
@@ -295,9 +317,21 @@ def tick(
             reasons[zone.zone_id] = Reason.ADJUSTED
             proposed[zone.zone_id] = target
 
+    # A spill zone that isn't controlled starts from its own damper: the one
+    # it had before the floor opened it (#93).
+    spill = snapshot.spill_zone
+    spill_alone = spill is not None and snapshot.spill_damper is not None
+    if spill_alone:
+        spill_state = state.get(spill, ZoneState())
+        base = snapshot.spill_damper if spill_state.spill_base is None else spill_state.spill_base
+        new_state[spill] = spill_state
+
     if aircon_pause is None:
+        if spill_alone:
+            proposed[spill] = base
         held = {z for z in demand if state.get(z, ZoneState()).floor_raised}
-        raised = _apply_airflow_floor(proposed, demand, reasons, snapshot.other_dampers, config, held)
+        first = spill if spill in proposed and (spill_alone or spill in demand) else None
+        raised = _apply_airflow_floor(proposed, demand, reasons, snapshot.other_dampers, config, held, first)
         # The floor's zone stays its zone until its damper is back at the
         # lowest setting. A pause leaves the mark as it is.
         for zone_id in demand:
@@ -305,6 +339,13 @@ def tick(
             new_state[zone_id] = replace(new_state[zone_id], floor_raised=keep)
 
     recommendations: dict[int, Recommendation] = {}
+    if spill_alone and aircon_pause is None:
+        # It goes back to its own damper once the floor no longer needs the opening.
+        value = proposed.pop(spill)
+        new_state[spill] = replace(new_state[spill], spill_base=base if value > base else None)
+        if value > base or value != snapshot.spill_damper:
+            change = value if value != snapshot.spill_damper else None
+            recommendations[spill] = Recommendation(spill, change, Reason.AIRFLOW_FLOOR)
     for zone in snapshot.zones:
         value = proposed.get(zone.zone_id, zone.damper)
         change = value if value != zone.damper else None
@@ -347,15 +388,15 @@ def supervise(
         for z in rooms
         if z.damper >= 100 and _demand(mode, z) > config.short_threshold + _EPSILON
     }
-    # Satisfied mirrors short: every room more than the short threshold past
-    # its target the comfortable way, so the set-point doesn't swing between
-    # two degrees when the right one lies between them (#76). A damper counts as near the lowest setting as far
-    # as the airflow floor needs it: the floor, not the room, is why it is
-    # open (#75).
-    near_minimum = _lowest(config) + config.step
+    # Satisfied: every room at its target or past it the comfortable way,
+    # with room to open its damper (#93). The headroom keeps the set-point
+    # from swinging between two degrees when the right one lies between them
+    # (#76): the dampers absorb the warmer (cooler, heating) air. A damper
+    # also has room as far as the airflow floor needs it: the floor, not the
+    # room, is why it is open (#75).
     satisfied = all(
-        _demand(mode, z) < -config.short_threshold - _EPSILON
-        and z.damper <= max(near_minimum, _floor_need(snapshot, z, config))
+        _demand(mode, z) <= _EPSILON
+        and z.damper <= max(HEADROOM, _floor_need(snapshot, z, config))
         for z in rooms
     )
     satisfied_since = (state.satisfied_since if state.satisfied_since is not None else now) if satisfied else None
@@ -377,13 +418,24 @@ def supervise(
         return _moved(target, Reason.ROOM_SHORT, rooms, now, carried, restart_timers)
 
     if satisfied_since is not None and now - satisfied_since >= config.satisfied_time:
+        # The comfortable way: up when cooling, down when heating.
+        way = 1 if mode is Mode.COOL else -1
+        if (baseline - setpoint) * way > 0:
+            # Back towards the baseline, never past it in one move.
+            target = setpoint + way * min(config.setpoint_step, abs(baseline - setpoint))
+            return _moved(target, Reason.SATISFIED, rooms, now, carried, restart_timers)
+        if _floor_holding(snapshot, config):
+            # Past the baseline, while the floor holds dampers open: it is
+            # pushing air nobody needs (#93). A room going short brings it back.
+            if way > 0:
+                target = min(upper, setpoint + config.setpoint_step)
+            else:
+                target = max(lower, setpoint - config.setpoint_step)
+            if (target - setpoint) * way <= 0:
+                return SetpointRecommendation(None, Reason.AT_LIMIT), carried
+            return _moved(target, Reason.SPILL_LIFT, rooms, now, carried, restart_timers)
         if setpoint == baseline:
             return SetpointRecommendation(None, Reason.AT_BASELINE), carried
-        if setpoint > baseline:
-            target = max(baseline, setpoint - config.setpoint_step)
-        else:
-            target = min(baseline, setpoint + config.setpoint_step)
-        return _moved(target, Reason.SATISFIED, rooms, now, carried, restart_timers)
 
     return SetpointRecommendation(None, Reason.HOLDING), carried
 
@@ -451,10 +503,21 @@ def _quantise(value: float, config: Config) -> int:
 def _floor_need(snapshot: Snapshot, zone: Zone, config: Config) -> int:
     """The damper the airflow floor needs from one zone, given the dampers of
     every other zone that is on (controlled or not), rounded up to the step."""
-    others = sum(snapshot.other_dampers) + sum(
-        z.damper for z in snapshot.zones if z.on and z.zone_id != zone.zone_id
-    )
+    others = _open_total(snapshot) - (zone.damper if zone.on else 0)
     return ceil((config.airflow_floor - others) / config.step) * config.step
+
+
+def _open_total(snapshot: Snapshot) -> int:
+    """The total damper across every zone that is on, controlled or not."""
+    spill = snapshot.spill_damper or 0
+    return sum(snapshot.other_dampers) + spill + sum(z.damper for z in snapshot.zones if z.on)
+
+
+def _floor_holding(snapshot: Snapshot, config: Config) -> bool:
+    """The airflow floor is holding dampers open: the zones that are on add
+    up to less than one damper step over it, so no damper can close a step
+    without the floor opening one again (#93)."""
+    return _open_total(snapshot) < config.airflow_floor + config.step
 
 
 def _apply_airflow_floor(
@@ -464,21 +527,27 @@ def _apply_airflow_floor(
     other_dampers: tuple[int, ...],
     config: Config,
     held: set[int],
+    spill: int | None = None,
 ) -> set[int]:
-    """Raise active zones a step at a time until the total across zones that
-    are on meets the floor. Overrides the rate limit and the deadband: the
-    floor protects the aircon. Returns the zones it raised.
+    """Raise zones a step at a time until the total across zones that are on
+    meets the floor. Overrides the rate limit and the deadband: the floor
+    protects the aircon. Returns the controlled zones it raised.
 
-    A zone the floor already holds up (`held`) is raised first, so the floor
-    doesn't swap zones each time demands shift slightly (#75). Otherwise the
-    most under-served zone goes first, the lowest zone id on a tie."""
+    The spill zone, if any, is raised first, until it is fully open (#93).
+    Then a zone the floor already holds up (`held`) is raised first, so the
+    floor doesn't swap zones each time demands shift slightly (#75).
+    Otherwise the most under-served zone goes first, the lowest zone id on a
+    tie."""
     raised: set[int] = set()
     total = sum(proposed.values()) + sum(other_dampers)
     while total < config.airflow_floor:
-        candidates = [z for z in demand if proposed[z] < 100]
-        if not candidates:
-            return raised
-        zone_id = max(candidates, key=lambda z: (z in held, demand[z], -z))
+        if spill is not None and proposed[spill] < 100:
+            zone_id = spill
+        else:
+            candidates = [z for z in demand if proposed[z] < 100]
+            if not candidates:
+                return raised
+            zone_id = max(candidates, key=lambda z: (z in held, demand[z], -z))
         # Next step-grid value above the current setting, never below the
         # zone minimum: a zone can sit below the minimum or off the grid.
         next_step = (proposed[zone_id] // config.step + 1) * config.step
