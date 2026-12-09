@@ -159,11 +159,14 @@ class SetpointState:
     """What the supervisor carries between ticks.
 
     `short_since` maps a zone id to when it started being short. Timers are
-    cleared by a pause and restarted by every set-point move.
+    cleared by a pause and restarted by every set-point move. The lift (#93)
+    has a timer of its own, so it waits a full satisfied time of its own
+    conditions.
     """
 
     short_since: Mapping[int, float] = field(default_factory=dict)
     satisfied_since: float | None = None
+    lift_since: float | None = None
 
 
 @dataclass(frozen=True)
@@ -412,10 +415,9 @@ def supervise(
         and _floor_holding(snapshot, config)
         and all(_demand(mode, z) <= _EPSILON and z.damper <= HEADROOM for z in rooms)
     )
-    satisfied_since = (
-        (state.satisfied_since if state.satisfied_since is not None else now) if satisfied or lift else None
-    )
-    carried = SetpointState(short_since, satisfied_since)
+    satisfied_since = (state.satisfied_since if state.satisfied_since is not None else now) if satisfied else None
+    lift_since = (state.lift_since if state.lift_since is not None else now) if lift else None
+    carried = SetpointState(short_since, satisfied_since, lift_since)
 
     if any(now - since >= config.short_time for since in short_since.values()):
         if mode is Mode.COOL:
@@ -428,12 +430,14 @@ def supervise(
             return SetpointRecommendation(None, Reason.AT_LIMIT), carried
         return _moved(target, Reason.ROOM_SHORT, rooms, now, carried, restart_timers)
 
-    if satisfied_since is not None and now - satisfied_since >= config.satisfied_time:
-        if lift:
-            target = min(upper, max(lower, setpoint + way * config.setpoint_step))
-            if (target - setpoint) * way <= 0:
-                return SetpointRecommendation(None, Reason.AT_LIMIT), carried
-            return _moved(target, Reason.SPILL_LIFT, rooms, now, carried, restart_timers)
+    if lift_since is not None and now - lift_since >= config.satisfied_time:
+        target = min(upper, max(lower, setpoint + way * config.setpoint_step))
+        if (target - setpoint) * way <= 0:
+            return SetpointRecommendation(None, Reason.AT_LIMIT), carried
+        return _moved(target, Reason.SPILL_LIFT, rooms, now, carried, restart_timers)
+
+    # While the lift's conditions hold, the lift wins: no move back meanwhile.
+    if not lift and satisfied_since is not None and now - satisfied_since >= config.satisfied_time:
         if setpoint == baseline:
             return SetpointRecommendation(None, Reason.AT_BASELINE), carried
         if setpoint > baseline:
@@ -454,7 +458,7 @@ def _moved(
     if not restart_timers:
         return SetpointRecommendation(target, reason), carried
     return SetpointRecommendation(target, reason), SetpointState(
-        short_since={z.zone_id: now for z in rooms}, satisfied_since=now
+        short_since={z.zone_id: now for z in rooms}, satisfied_since=now, lift_since=now
     )
 
 

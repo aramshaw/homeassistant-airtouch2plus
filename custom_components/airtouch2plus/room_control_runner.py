@@ -95,6 +95,10 @@ def _valid_setpoint(value) -> bool:
     return type(value) is int and SETPOINT_MIN <= value <= SETPOINT_MAX
 
 
+def _valid_damper(value) -> bool:
+    return type(value) is int and 0 <= value <= 100
+
+
 @dataclass(frozen=True)
 class ZoneAdvice:
     """`suggested` is the recommended damper as room control would send it,
@@ -169,6 +173,10 @@ class RoomControlRunner:
         self._restore_to: int | None = None  # the baseline to send back after switching off
         # (baseline, set-points that keep it) saved before a restart
         self._restored: tuple[int, set[int]] | None = None
+        # A former spill zone the floor left open, after a restart or reload
+        # that changed the spill zone setting (#93): zone id -> (its own
+        # damper, the dampers the floor left it at).
+        self._spill_returns: dict[int, tuple[int, set[int]]] = {}
         self._setpoint_failing = False
         # The library replaces a status object with each status it receives,
         # so a status that is not one of these has arrived since. The aircon
@@ -252,6 +260,48 @@ class RoomControlRunner:
             reported = {setpoint, sent} if _valid_setpoint(sent) else {setpoint}
             if self._current_setpoint() in reported:
                 self._restore_to = restore_to
+
+    def restore_spill(self, saved) -> None:
+        """The own dampers saved before a restart or reload (see
+        `spill_dampers`). A zone that reports a damper the floor didn't leave
+        it at was changed meanwhile and keeps it; so does a zone room control
+        now controls. The spill zone gets its own damper back once the floor
+        no longer needs it; a former spill zone goes back to it (see
+        `_return_former_spill_zones`). Bad or missing data is ignored."""
+        groups = self.client.groups_by_id
+        for record in saved if isinstance(saved, list) else ():
+            if not isinstance(record, dict):
+                continue
+            zone_id, own, opening = record.get("zone"), record.get("own"), record.get("open")
+            if not (type(zone_id) is int and _valid_damper(own) and isinstance(opening, list)
+                    and all(_valid_damper(damper) for damper in opening)):
+                continue
+            group = groups.get(zone_id)
+            if group is None or zone_id in self.settings.controlled_zones or group.status.damp not in opening:
+                continue
+            if zone_id == self.settings.spill_zone:
+                self._zone_state[zone_id] = ZoneState(spill_base=own)
+            else:
+                self._spill_returns[zone_id] = (own, set(opening))
+
+    @property
+    def spill_dampers(self) -> list[dict[str, object]]:
+        """Each zone the airflow floor holds open past its own damper (#93):
+        the spill zone, and any former spill zone still to go back. Saved
+        with the switch, so a restart or reload doesn't lose them. `open` is
+        the damper the zone reports and any sent to it still in flight.
+        Reading it changes nothing."""
+        owed = {zone_id: own for zone_id, (own, _) in self._spill_returns.items()}
+        spill = self.settings.spill_zone
+        state = self._zone_state.get(spill)
+        if state is not None and state.spill_base is not None and spill not in self.settings.controlled_zones:
+            owed[spill] = state.spill_base
+        groups = self.client.groups_by_id
+        return [
+            {"zone": zone_id, "own": own, "open": sorted(
+                {groups[zone_id].status.damp} | ({self._sent[zone_id]} if zone_id in self._sent else set()))}
+            for zone_id, own in sorted(owed.items()) if zone_id in groups
+        ]
 
     @property
     def pending_restore(self) -> int | None:
@@ -347,6 +397,7 @@ class RoomControlRunner:
         spill = recommendations.get(snapshot.spill_zone)
         if controlling and spill is not None and snapshot.spill_damper is not None:
             self._send_zone_damper(spill.zone_id, snapshot.spill_damper, spill.damper)
+        self._return_former_spill_zones(controlling)
 
         # Only a damper actually sent starts the rate limit: a suggestion that
         # wasn't sent must not hold back the next one.
@@ -379,6 +430,19 @@ class RoomControlRunner:
         if self.settings.spill_zone is not None:
             watched.add(self.settings.spill_zone)
         return watched
+
+    def _return_former_spill_zones(self, controlling: bool) -> None:
+        """A former spill zone the floor left open goes back to its own
+        damper (#93) while room control is controlling. At any damper but
+        the floor's opening it is back, or was changed by hand and keeps that
+        damper: either way it is done with, and nothing more is sent to it."""
+        groups = self.client.groups_by_id
+        for zone_id, (own, opening) in list(self._spill_returns.items()):
+            damper = groups[zone_id].status.damp
+            if damper not in opening:
+                del self._spill_returns[zone_id]
+            elif controlling:
+                self._send_zone_damper(zone_id, damper, own)
 
     def _held_zones(self, now: float) -> set[int]:
         """Watch each controlled zone's damper, and the spill zone's. A

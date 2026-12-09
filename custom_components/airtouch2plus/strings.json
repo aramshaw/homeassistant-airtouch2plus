@@ -73,5 +73,12 @@
     "abort": {
       "not_loaded": "The integration isn't connected to the controller yet. Try again once it has loaded."
     }
+  },
+  "selector": {
+    "spill_zone": {
+      "options": {
+        "none": "No spill zone"
+      }
+    }
   }
 }

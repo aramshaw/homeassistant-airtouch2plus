@@ -195,11 +195,14 @@ class RoomControlOptionsFlow(config_entries.OptionsFlow):
 
     def _spill_selector(self) -> SelectSelector:
         """No spill zone, or any zone, controlled or not. Zone names come from
-        the controller, so the options carry their own labels."""
+        the controller, so the options carry their own labels. "No spill
+        zone" is shown from the translation strings; its label here is only
+        the fallback the selector requires."""
         options = [{"value": SPILL_NONE, "label": "No spill zone"}] + [
             {"value": str(zone_id), "label": label} for zone_id, label in self._labels.items()
         ]
-        return SelectSelector(SelectSelectorConfig(options=options, mode=SelectSelectorMode.DROPDOWN))
+        return SelectSelector(SelectSelectorConfig(
+            options=options, mode=SelectSelectorMode.DROPDOWN, translation_key=CONF_SPILL_ZONE))
 
 
 def _tuning_values(settings: Settings) -> dict[str, float]:

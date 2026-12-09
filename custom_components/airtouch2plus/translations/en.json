@@ -73,5 +73,12 @@
                 "title": "Room control: zones"
             }
         }
+    },
+    "selector": {
+        "spill_zone": {
+            "options": {
+                "none": "No spill zone"
+            }
+        }
     }
 }

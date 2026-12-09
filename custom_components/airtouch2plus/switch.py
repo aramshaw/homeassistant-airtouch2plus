@@ -34,7 +34,8 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
     and hadn't seen echoed are saved with the switch's state, so after a
     restart the baseline is the user's set-point, not one room control had
     moved to. So is a baseline still waiting to go back after switching off:
-    it still goes back after a restart."""
+    it still goes back after a restart. So are the own dampers of zones the
+    airflow floor holds open (#93), through a restart or a reload."""
 
     _attr_should_poll = False
     _attr_has_entity_name = True
@@ -68,6 +69,7 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
             "setpoint": self._runner.last_setpoint,
             "sent": self._runner.sent_setpoint,
             "restore": self._runner.pending_restore,
+            "spill": self._runner.spill_dampers,
         })
 
     async def async_added_to_hass(self) -> None:
@@ -78,6 +80,7 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
             extra = await self.async_get_last_extra_data()
             if extra is not None:
                 saved = extra.as_dict()
+                self._runner.restore_spill(saved.get("spill"))
                 if enabled:
                     self._runner.restore(
                         saved.get("baseline"), saved.get("setpoint"), saved.get("sent"))
