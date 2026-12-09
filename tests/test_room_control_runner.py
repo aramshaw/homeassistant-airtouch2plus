@@ -54,6 +54,13 @@ AC5 "clearing the sensor removes it, mapping again brings it back with the same 
     -> unit (test_room_control_followups.py, setup registry clean-up) + the same unique ID from setup here
 AC6 "no existing unique ID changes" -> existing entity tests
 AC7 "README, room control guide, CHANGELOG; gate passes" -> no test (docs) + the gate itself
+
+Issue #71 (maintainer's decisions).
+Item 2 "a send followed by a fresh status that doesn't match it clears the record; a later
+    console change to the sent value then starts a manual hold" -> unit (fake statuses)
+Coordinator: a status already in hand when the send went out doesn't clear it -> unit (held send)
+#72 "a recommendation that rounds to the current damper reads within_step with
+    change_suggested False, switch on or off" -> unit (saved step of 3, read as 5)
 """
 import asyncio
 import logging
@@ -68,7 +75,13 @@ import custom_components.airtouch2plus as integration
 from custom_components.airtouch2plus import room_control_runner as runner_module
 from custom_components.airtouch2plus import sensor as sensor_platform
 from custom_components.airtouch2plus import switch as switch_platform
-from custom_components.airtouch2plus.room_control import Config, Settings, ZoneSettings, _lowest
+from custom_components.airtouch2plus.room_control import (
+    Config,
+    Settings,
+    ZoneSettings,
+    _lowest,
+    config_from_options,
+)
 from custom_components.airtouch2plus.room_control_runner import RoomControlRunner
 
 AIRCON_DEVICE = {"identifiers": {("airtouch2plus", "at2plus_ac_0")}}
@@ -1013,6 +1026,25 @@ def test_switched_off_the_suggestion_is_the_damper_that_would_be_sent(
     assert sys.client.commands == []
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_saved_step_of_3_reads_within_step_when_the_damper_rounds_to_the_current_one(
+        tracker, enabled):
+    """#72: a step saved before it had to be a multiple of 5 reads as 5, so the
+    logic rounds as the runner does and the reason agrees with no change."""
+    sys = make_system(config=config_from_options({"step": 3, "kp_cool": 5.0}).config)
+    sys.runner.start()
+    sys.runner.set_enabled(enabled)
+    report_status(sys)
+
+    warm_tick(sys, temperature=22.4)  # 50 + 5 x 0.4 = 52: 50 as a multiple of 5
+
+    status = sensor_platform.RoomControlStatus(sys.runner)
+    zone = status.extra_state_attributes["zones"]["Room A"]
+    assert (zone["reason"], zone["change_suggested"], zone["suggested_damper"]) == (
+        "within_step", False, 50)
+    assert sys.client.commands == []
+
+
 def test_a_zone_minimum_of_0_never_sends_a_damper_below_5(tracker):
     """A 0% damper may close the zone on the controller: room control never
     turns a zone off, so the lowest damper it sends is 5%."""
@@ -1321,6 +1353,46 @@ def test_two_sends_to_one_zone_failing_in_turn_raise_nothing(tracker):
     sys.clock.now += 60
     tracker.fire_timer()
     assert sys.runner.zones[1].reason.value == "manual_hold"
+
+
+# Issue #71 item 2: a fresh status that doesn't show a send drops its record
+
+
+@pytest.mark.parametrize("zone_off", [False, True], ids=["unchanged", "zone_turned_off"])
+def test_a_fresh_status_without_the_sent_damper_lets_a_later_console_change_hold(
+        tracker, zone_off):
+    """The send went through but didn't take: the next zone status shows
+    another damper (or the zone turned off at the same moment). A later
+    console change to the value sent is the user's, not the runner's echo."""
+    sys = make_active()
+    warm_tick(sys)  # 60 s: sends 85
+    report_status(sys)  # a fresh zone status, still at 50
+    if zone_off:
+        sys.client.groups_by_id[1].status.power = GroupPower.OFF
+    warm_tick(sys)
+
+    set_damper(sys, 1, 85)  # changed on the console, to the value sent
+    sys.client.groups_by_id[1].status.power = GroupPower.ON
+    warm_tick(sys)
+
+    assert damper_sends(sys, 1) == [85]
+    assert sys.runner.zones[1].reason.value == "manual_hold"
+
+
+def test_a_status_already_in_hand_when_the_send_went_out_keeps_its_record(tracker):
+    """A zone status that arrives after the tick but before the send goes out
+    (a slow connection) can't show the send: its echo is still the runner's."""
+    sys = make_active()
+    pending = hold_sends(sys)
+    warm_tick(sys)  # 60 s: 85 waits to go out
+    report_status(sys)  # a zone status, still at 50, before it does
+    run_send(sys, pending[0], fail=False)
+    warm_tick(sys)  # no status since the send
+
+    set_damper(sys, 1, 85)  # the echo
+    warm_tick(sys)
+
+    assert sys.runner.zones[1].reason.value != "manual_hold"
 
 
 # Issue #24 AC6: no zone is turned on or off
