@@ -315,6 +315,11 @@ class RoomControlRunner:
 
         previous = self._zone_state
         recommendations, zone_state = tick(snapshot, previous, self.settings.config)
+        # An uncontrolled spill zone the floor can't use now (off, or held)
+        # keeps its own damper for when it can (#93).
+        spill_id = self.settings.spill_zone
+        if spill_id in previous and spill_id not in zone_state and spill_id not in self.settings.controlled_zones:
+            zone_state[spill_id] = previous[spill_id]
         zones = {zone.zone_id: zone for zone in snapshot.zones}
         sent: set[int] = set()
         self.zones = {}
@@ -338,6 +343,10 @@ class RoomControlRunner:
                 sent.add(zone_id)
             self.zones[zone_id] = ZoneAdvice(
                 zone_id, zone.damper, suggested, change, rec.reason, controlling)
+        # A spill zone that isn't controlled gets only the floor's opening (#93).
+        spill = recommendations.get(snapshot.spill_zone)
+        if controlling and spill is not None and snapshot.spill_damper is not None:
+            self._send_zone_damper(spill.zone_id, snapshot.spill_damper, spill.damper)
 
         # Only a damper actually sent starts the rate limit: a suggestion that
         # wasn't sent must not hold back the next one.
@@ -363,16 +372,27 @@ class RoomControlRunner:
                 off_target[zone_id] = round(temperature - zone.target, 1) + 0.0
         return off_target
 
+    def _watched_zones(self) -> set[int]:
+        """The zones whose dampers room control may send: the controlled
+        zones and the spill zone (#93)."""
+        watched = set(self.settings.controlled_zones)
+        if self.settings.spill_zone is not None:
+            watched.add(self.settings.spill_zone)
+        return watched
+
     def _held_zones(self, now: float) -> set[int]:
-        """Watch each controlled zone's damper. A change the runner didn't
-        send came from the console or the app: while the switch is on, the
-        zone is held for the manual hold time. Returns the zones held now.
+        """Watch each controlled zone's damper, and the spill zone's. A
+        change the runner didn't send came from the console or the app: while
+        the switch is on, the zone is held for the manual hold time. Returns
+        the zones held now. An uncontrolled spill zone changed by hand keeps
+        its new damper as its own, switch on or off (#93).
 
         A zone status that arrived after a send and doesn't show it means the
         send didn't take (#71): its record goes, so a later change to that
         damper is a manual one."""
         groups = self.client.groups_by_id
-        for zone_id in self.settings.controlled_zones:
+        watched = self._watched_zones()
+        for zone_id in watched:
             group = groups.get(zone_id)
             if group is None:
                 continue
@@ -386,10 +406,12 @@ class RoomControlRunner:
                 continue
             if damper == self._forget_send(zone_id):
                 continue  # the controller echoing the runner's own change
+            if zone_id not in self.settings.controlled_zones:
+                self._zone_state.pop(zone_id, None)  # the spill zone's own damper is now this one
             if self.enabled:
                 self._hold_until[zone_id] = now + self.settings.manual_hold
         self._hold_until = {z: until for z, until in self._hold_until.items() if until > now}
-        return {z for z in self._hold_until if z in groups and z in self.settings.controlled_zones}
+        return {z for z in self._hold_until if z in groups and z in watched}
 
     def _forget_send(self, zone_id: int) -> int | None:
         """Drop a zone's send record. Returns the damper it held."""
@@ -397,19 +419,22 @@ class RoomControlRunner:
         return self._sent.pop(zone_id, None)
 
     def _send_damper(self, zone: Zone, damper: int) -> bool:
+        return self._send_zone_damper(zone.zone_id, zone.damper, damper)
+
+    def _send_zone_damper(self, zone_id: int, current: int, damper: int) -> bool:
         """Send one zone's new damper, as `_damper_to_send` gives it. Only
         the damper: the zone's power is left as it is. Returns whether
         anything was sent. A value already sent and not yet echoed is still
         in flight, so it isn't sent again (a failed send drops its record)."""
         value = _damper_to_send(damper)
-        if value == zone.damper or self._sent.get(zone.zone_id) == value:
+        if value == current or self._sent.get(zone_id) == value:
             return False
-        group = self.client.groups_by_id[zone.zone_id]
-        self._forget_send(zone.zone_id)
-        self._sent[zone.zone_id] = value
+        group = self.client.groups_by_id[zone_id]
+        self._forget_send(zone_id)
+        self._sent[zone_id] = value
         self.hass.async_create_task(
-            self._async_set_damp(zone.zone_id, group, value),
-            f"AirTouch room control zone {zone.zone_id} damper")
+            self._async_set_damp(zone_id, group, value),
+            f"AirTouch room control zone {zone_id} damper")
         return True
 
     async def _async_set_damp(self, zone_id: int, group, value: int) -> None:
@@ -627,9 +652,16 @@ class RoomControlRunner:
 
     def _snapshot(self, aircon, now: float, held: set[int]) -> Snapshot:
         """A held zone is left out of control, and its damper counts towards
-        the airflow floor like an uncontrolled zone's."""
+        the airflow floor like an uncontrolled zone's. So does a spill zone
+        that is held, and one that is off doesn't count: the floor then works
+        as it would without one (#93)."""
         groups = self.client.groups_by_id
         controlled = self.settings.controlled_zones
+        spill = self.settings.spill_zone
+        spill_group = groups.get(spill)
+        if spill_group is None or spill in held or not spill_group.is_on():
+            spill = None
+        spill_damper = spill_group.status.damp if spill is not None and spill not in controlled else None
         zones = []
         for zone_id, zone in controlled.items():
             group = groups.get(zone_id)
@@ -643,6 +675,7 @@ class RoomControlRunner:
         others = tuple(
             group.status.damp for zone_id, group in groups.items()
             if (zone_id not in controlled or zone_id in held) and group.is_on()
+            and not (zone_id == spill and spill_damper is not None)
         )
         mode = _MODES.get(aircon.status.mode, Mode.OTHER)
         return Snapshot(
@@ -650,6 +683,8 @@ class RoomControlRunner:
             aircon=Aircon(on=aircon.is_on(), connected=self.client.connected, mode=mode),
             zones=tuple(zones),
             other_dampers=others,
+            spill_zone=spill,
+            spill_damper=spill_damper,
         )
 
     def _room(self, entity_id: str) -> tuple[float | None, float | None]:
