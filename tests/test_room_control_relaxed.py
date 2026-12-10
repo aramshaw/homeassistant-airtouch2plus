@@ -188,6 +188,21 @@ def test_a_move_restarts_the_wait_from_the_temperatures_at_the_move():
     assert dict(state.relaxed_from) == {1: pytest.approx(-1.0), 2: pytest.approx(colder(20.5, 0.4)(now) - 22.0)}
 
 
+@pytest.mark.parametrize("aircon, setpoint", [(COOL_ON, 23), (HEAT_ON, 25)])
+def test_a_step_never_goes_past_the_starting_point(aircon, setpoint):
+    """A 2 °C set-point step from one degree short of the start lands on it."""
+    def zones(now):
+        drift = 0.4 * now / WAIT
+        cold = round(20.5 - drift if aircon is COOL_ON else 23.5 + drift, 1)
+        return [zone(1, 40, 22.0, now), zone(2, LOW, cold, now)]
+
+    out, final = run(zones, seconds=WAIT * 2, setpoint=setpoint, aircon=aircon,
+                     config=replace(CONFIG, setpoint_step=2))
+
+    assert out == [(WAIT, 24, Reason.RELAXED_RETURN)]
+    assert final == 24
+
+
 def test_only_short_of_the_starting_point():
     """At the starting point, or past it the comfortable way (after a lift),
     a step back would make a cold room colder: no relaxed path."""
@@ -205,6 +220,19 @@ def test_heat_steps_the_set_point_back_down():
     out, _ = run(zones, seconds=WAIT * 3, setpoint=26, baseline=24, aircon=HEAT_ON)
 
     assert out == [(WAIT, 25, Reason.RELAXED_RETURN), (WAIT * 2, 24, Reason.RELAXED_RETURN)]
+
+
+def test_a_room_back_from_a_stale_sensor_mid_wait_starts_from_where_it_is():
+    """Zone 3's sensor is stale for the first half of the wait. Back, it
+    counts from its first fresh reading, not from nothing."""
+    def zones(now):
+        stale = now < WAIT / 2
+        zone_3 = Zone(3, True, LOW, 19.5, -CONFIG.stale_after - 1 if stale else now, 22.0)
+        return night(colder(20.5, 0.4), lambda now: 19.5)(now)[:2] + [zone_3]
+
+    out, _ = run(zones, seconds=WAIT)
+
+    assert out == [(WAIT, 23, Reason.RELAXED_RETURN)]
 
 
 def test_a_caller_that_only_shows_the_move_keeps_the_wait_running():
