@@ -28,7 +28,7 @@ From 0.4.x: each zone's controls move onto the aircon device. Entity IDs don't c
 
 Room control is optional. You don't need room sensors to use this integration: without them it works like any AirTouch 2+ integration, with the aircon, zones, dampers, favourites and the console temperature. Room control does nothing until you pick a sensor for a zone and turn on the `Room control` switch, which is off after install or upgrade. The switch, `Room control status` and `Suggested set-point` still appear; with the switch off they only show suggestions.
 
-Room control uses a temperature sensor in each room to manage that room's temperature. Dampers go first: rooms short of their target (too warm when cooling, too cool when heating) get more air, and rooms past it get less. Only when a room is still short with its damper fully open does it move the aircon's single set-point, a degree at a time. It moves the set-point back once every room is satisfied.
+Room control uses a temperature sensor in each room to manage that room's temperature. Dampers go first: rooms short of their target (too warm when cooling, too cool when heating) get more air, and rooms past it get less. Only when a room is still short with its damper fully open does it move the aircon's single set-point, a degree at a time. It moves the set-point back once every room is satisfied, or more slowly while the cold rooms keep getting colder.
 
 With the `Room control` switch on, it sends the dampers and the set-point. With it off, it only suggests. It never turns a zone or the aircon on or off, and never changes the mode or fan speed.
 

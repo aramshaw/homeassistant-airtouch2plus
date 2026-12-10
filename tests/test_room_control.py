@@ -912,7 +912,10 @@ def test_a_step_back_can_leave_the_timers_running():
     rec, after = supervise(snapshot, 23, 24, state, CONFIG, restart_timers=False)
 
     assert (rec.setpoint, rec.reason) == (24, Reason.SATISFIED)
-    assert after == SetpointState(satisfied_since=0.0)
+    # Every room cold at the lowest setting, short of the baseline: the
+    # relaxed move back's wait (#100) starts here, untouched by the move.
+    assert after.relaxed_since == SATISFIED_TIME
+    assert replace(after, relaxed_since=None, relaxed_from={}) == SetpointState(satisfied_since=0.0)
 
 
 def test_step_back_waits_the_satisfied_time_after_a_move():

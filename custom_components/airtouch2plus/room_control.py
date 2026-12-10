@@ -54,6 +54,7 @@ class Reason(Enum):
     NO_ROOMS = "no_rooms"
     HOLDING = "holding"
     SPILL_LIFT = "spill_lift"  # past the baseline the comfortable way, while the floor adds opening (#93)
+    RELAXED_RETURN = "relaxed_return"  # back towards the baseline while a room keeps getting colder (#100)
     # Set by the runner, not by this logic (#24)
     MANUAL_HOLD = "manual_hold"
     WAITING_FOR_STATUS = "waiting_for_status"
@@ -161,12 +162,15 @@ class SetpointState:
     `short_since` maps a zone id to when it started being short. Timers are
     cleared by a pause and restarted by every set-point move. The lift (#93)
     has a timer of its own, so it waits a full satisfied time of its own
-    conditions.
+    conditions. So does the relaxed move back (#100): `relaxed_from` holds
+    each room's demand when its wait started, for the trend check.
     """
 
     short_since: Mapping[int, float] = field(default_factory=dict)
     satisfied_since: float | None = None
     lift_since: float | None = None
+    relaxed_since: float | None = None
+    relaxed_from: Mapping[int, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -188,6 +192,11 @@ DAMPER_STEP = 5
 # or below this: the dampers then have room to open for the warmer air
 # (cooler, heating) (#93).
 HEADROOM = 80
+
+# The relaxed move back's trend check (#100): over its wait, a cold room has
+# moved at least this much further past its target the comfortable way, and
+# no room this much or more towards short. °C.
+TREND = 0.3
 
 # Keys in the config entry's options (#22). Tuning values are stored under
 # Config's field names. Defined here, beside the parser, and re-exported by
@@ -418,9 +427,33 @@ def supervise(
         and _floor_holding(snapshot, config)
         and all(_demand(mode, z) <= _EPSILON and z.damper <= HEADROOM for z in rooms)
     )
+    # The relaxed move back (#100): short of the baseline (below it when
+    # cooling, above it when heating), no room short, none more than the
+    # deadband warmer (cooler, heating) than its target, and a cold room: more
+    # than the short threshold past its target the comfortable way, with its
+    # damper near the lowest setting. A room the airflow floor holds open
+    # doesn't count: the floor, not the set-point, is why it is cold.
+    demands = {z.zone_id: _demand(mode, z) for z in rooms}
+    cold = {
+        z.zone_id for z in rooms
+        if demands[z.zone_id] < -config.short_threshold - _EPSILON and z.damper <= near_minimum
+    }
+    relaxed = (
+        (setpoint - baseline) * way < 0
+        and not short_since
+        and all(d <= config.deadband + _EPSILON for d in demands.values())
+        and bool(cold)
+    )
     satisfied_since = (state.satisfied_since if state.satisfied_since is not None else now) if satisfied else None
     lift_since = (state.lift_since if state.lift_since is not None else now) if lift else None
-    carried = SetpointState(short_since, satisfied_since, lift_since)
+    if not relaxed:
+        relaxed_since, relaxed_from = None, {}
+    elif state.relaxed_since is None:
+        relaxed_since, relaxed_from = now, demands
+    else:
+        # A room back from a pause during the wait starts from where it is.
+        relaxed_since, relaxed_from = state.relaxed_since, {**demands, **state.relaxed_from}
+    carried = SetpointState(short_since, satisfied_since, lift_since, relaxed_since, relaxed_from)
 
     if any(now - since >= config.short_time for since in short_since.values()):
         if mode is Mode.COOL:
@@ -431,13 +464,13 @@ def supervise(
             moved = target > setpoint
         if not moved:
             return SetpointRecommendation(None, Reason.AT_LIMIT), carried
-        return _moved(target, Reason.ROOM_SHORT, rooms, now, carried, restart_timers)
+        return _moved(target, Reason.ROOM_SHORT, rooms, now, carried, restart_timers, demands)
 
     if lift_since is not None and now - lift_since >= config.satisfied_time:
         target = min(upper, max(lower, setpoint + way * config.setpoint_step))
         if (target - setpoint) * way <= 0:
             return SetpointRecommendation(None, Reason.AT_LIMIT), carried
-        return _moved(target, Reason.SPILL_LIFT, rooms, now, carried, restart_timers)
+        return _moved(target, Reason.SPILL_LIFT, rooms, now, carried, restart_timers, demands)
 
     # While the lift's conditions hold, the lift wins: no move back meanwhile.
     if not lift and satisfied_since is not None and now - satisfied_since >= config.satisfied_time:
@@ -447,21 +480,38 @@ def supervise(
             target = max(baseline, setpoint - config.setpoint_step)
         else:
             target = min(baseline, setpoint + config.setpoint_step)
-        return _moved(target, Reason.SATISFIED, rooms, now, carried, restart_timers)
+        return _moved(target, Reason.SATISFIED, rooms, now, carried, restart_timers, demands)
+
+    if relaxed_since is not None and now - relaxed_since >= 2 * config.satisfied_time:
+        # The trend check, against the demands when the wait started. The
+        # neediest room at its target and another cold looks the same on a
+        # settled hot afternoon as on a cooling night; only the night has a
+        # cold room getting colder.
+        drift = {z: d - relaxed_from[z] for z, d in demands.items()}
+        colder = any(drift[z] <= -TREND + _EPSILON for z in cold)
+        warmer = any(change >= TREND - _EPSILON for change in drift.values())
+        if colder and not warmer:
+            step = setpoint + way * config.setpoint_step
+            target = min(baseline, step) if way > 0 else max(baseline, step)
+            return _moved(target, Reason.RELAXED_RETURN, rooms, now, carried, restart_timers, demands)
+        # No trend over this wait: the next one starts from here.
+        carried = replace(carried, relaxed_since=now, relaxed_from=demands)
 
     return SetpointRecommendation(None, Reason.HOLDING), carried
 
 
 def _moved(
     target: int, reason: Reason, rooms: list[Zone], now: float,
-    carried: SetpointState, restart_timers: bool,
+    carried: SetpointState, restart_timers: bool, demands: Mapping[int, float],
 ) -> tuple[SetpointRecommendation, SetpointState]:
     """A move restarts every timer that is still running, unless the caller
-    only shows it (`restart_timers` False): then the timers carry on."""
+    only shows it (`restart_timers` False): then the timers carry on. The
+    relaxed move back's wait restarts from the demands at the move."""
     if not restart_timers:
         return SetpointRecommendation(target, reason), carried
     return SetpointRecommendation(target, reason), SetpointState(
-        short_since={z.zone_id: now for z in rooms}, satisfied_since=now, lift_since=now
+        short_since={z.zone_id: now for z in rooms}, satisfied_since=now, lift_since=now,
+        relaxed_since=now, relaxed_from=demands,
     )
 
 

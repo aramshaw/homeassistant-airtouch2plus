@@ -4,6 +4,9 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Changed
+- **Room control now moves the set-point back towards where it started on a cooling night, even with one room at its target** (#100). Before, after a room went short and the set-point stepped down, it only moved back once every room was more than 0.5 °C past its target. One room sitting at its target kept the set-point low all night while other rooms ran 1 to 3 °C cold. Now a second, slower path moves it back a step (reason `relaxed_return`). It needs no room more than the deadband too warm, a room at or near its lowest damper more than 0.5 °C too cold and at least 0.3 °C colder than 40 minutes earlier, and no room 0.3 °C or more warmer. On a settled hot afternoon the cold room holds steady, so the set-point stays put as before. Heating works the same way, mirrored.
+
 ## [0.6.5.1] - 2026-12-09
 
 ### Added
