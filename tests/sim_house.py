@@ -26,7 +26,7 @@ from typing import Callable
 from airtouch2.protocol.at2plus.enums import AcMode
 from test_room_control_runner import Clock, FakeAircon, FakeClient, FakeGroup, FakeHass, FakeStates
 
-from custom_components.airtouch2plus.room_control import Config, Settings, ZoneSettings
+from custom_components.airtouch2plus.room_control import Config, Reason, Settings, ZoneSettings
 from custom_components.airtouch2plus.room_control_runner import RoomControlRunner
 
 
@@ -57,6 +57,7 @@ class Minute:
     setpoint: int  # as the aircon status reported it
     dampers_sent: dict[int, int] = field(default_factory=dict)
     setpoint_sent: int | None = None
+    setpoint_reason: Reason | None = None  # the supervisor's reason at this tick (#100)
 
 
 class House:
@@ -171,6 +172,8 @@ class House:
             setpoint=self.setpoint,
         )
         self.runner.tick()
+        if self.runner.setpoint is not None:
+            record.setpoint_reason = self.runner.setpoint.reason
         self._apply_commands(record)
         self.history.append(record)
         return record
