@@ -34,6 +34,14 @@ setting: the three-zone houses cover that (#75).
     with assert_lift_rule added: every move past the baseline follows the lift rule
 #93 the evening with only controlled zones open now lifts past the baseline once it is back there
     (test_with_only_controlled_zones_open_the_set_point_returns_to_baseline, changed)
+
+#100 "#76's and #74's hot afternoons settle as on master: no relaxed_return step" -> closed loop
+    (assert_no_relaxed_return in each; the evening ones before their load drops)
+#100 "a night with the load falling steps back towards the start" -> closed loop
+    (test_a_night_with_the_load_falling_steps_back_towards_the_start)
+#100 "the same night with the load flat: no relaxed_return step" -> closed loop
+    (test_a_night_with_the_load_flat_takes_no_relaxed_step)
+#100 every relaxed step follows the rule, trend included -> assert_relaxed_rule, every scenario
 """
 import time
 
@@ -137,19 +145,52 @@ def floor_need(record, zone_id):
     return -(-(CONFIG.airflow_floor - others) // CONFIG.step) * CONFIG.step
 
 
+def relaxed_steps(house):
+    return [r for r in setpoint_moves(house) if r.setpoint_reason is rc.Reason.RELAXED_RETURN]
+
+
+def assert_no_relaxed_return(house, before=None):
+    """No relaxed move back (#100), or none before minute `before`."""
+    early = [r.minute for r in relaxed_steps(house) if before is None or r.minute < before]
+    assert early == [], f"relaxed_return steps at minutes {early}"
+
+
 def assert_move_back_only_when_satisfied(house, baseline=BASELINE):
     """A move back up towards the baseline needs every room more than the
     short threshold cooler than its target (#76), its damper near the lowest
-    setting or no higher than the airflow floor needs it (#75). A move up
-    from the baseline or past it is a lift: see assert_lift_rule."""
+    setting or no higher than the airflow floor needs it (#75), unless it is
+    the relaxed move back: see assert_relaxed_rule. A move up from the
+    baseline or past it is a lift: see assert_lift_rule."""
     for record in setpoint_moves(house):
-        if record.setpoint < record.setpoint_sent <= baseline:
+        if record.setpoint < record.setpoint_sent <= baseline and record.setpoint_reason is not rc.Reason.RELAXED_RETURN:
             assert all(
                 demand(house, record, z) < -CONFIG.short_threshold - 1e-9
                 and record.dampers[z] <= max(NEAR_MINIMUM, floor_need(record, z))
                 for z in sensed(house)
             ), f"set-point moved back at minute {record.minute} with a room not satisfied"
     assert_lift_rule(house, baseline)
+    assert_relaxed_rule(house, baseline)
+
+
+def assert_relaxed_rule(house, baseline=BASELINE):
+    """A relaxed move back (#100) is one step up towards the baseline, never
+    past it. Every room is no more than the deadband warmer than its target,
+    and a room at its lowest setting or one step above, more than the short
+    threshold cool, is at least the trend colder than twice the satisfied
+    time before, with no room the trend or more warmer."""
+    wait = int(2 * CONFIG.satisfied_time // 60)
+    for record in relaxed_steps(house):
+        assert record.setpoint < record.setpoint_sent <= baseline
+        before = house.history[record.minute - 1 - wait]  # history[i] is minute i + 1
+        drift = {z: demand(house, record, z) - demand(house, before, z) for z in sensed(house)}
+        assert all(demand(house, record, z) <= CONFIG.deadband + 1e-9 for z in sensed(house))
+        assert any(
+            demand(house, record, z) < -CONFIG.short_threshold and record.dampers[z] <= NEAR_MINIMUM
+            and drift[z] <= -rc.TREND + 1e-9
+            for z in sensed(house)
+        ), f"relaxed step at minute {record.minute} with no cold room getting colder"
+        assert all(d < rc.TREND - 1e-9 for d in drift.values()), (
+            f"relaxed step at minute {record.minute} with a room warming towards short")
 
 
 def assert_lift_rule(house, baseline=BASELINE):
@@ -227,6 +268,7 @@ def test_hot_afternoon_brings_every_room_to_target_vents_first():
     assert_comfortable_from(house, 2 * HOUR)
     assert setpoint_moves(house), "the set-point never moved"
     assert_settled_from(house, 2 * HOUR)
+    assert_no_relaxed_return(house)
     assert_vents_first(house)
     assert_step_rules(house)
     assert_move_back_only_when_satisfied(house)
@@ -245,6 +287,7 @@ def test_hot_afternoon_with_only_three_zones_open_settles_too():
     assert_comfortable_from(house, 2 * HOUR, cooler=2.0)  # the floor's room runs about 1.5 °C cool
     assert setpoint_moves(house), "the set-point never moved"
     assert_settled_from(house, 2 * HOUR)
+    assert_no_relaxed_return(house)
     assert_vents_first(house)
     assert_step_rules(house)
     assert_move_back_only_when_satisfied(house)
@@ -263,6 +306,7 @@ def test_one_hot_room_opens_first_and_the_others_trim_back():
         assert abs(demand(house, record, 1)) <= 1.0
         assert all(demand(house, record, z) <= CONFIG.short_threshold for z in (2, 3, 4))
     assert all(house.history[-1].dampers[z] < 100 for z in (2, 3, 4))
+    assert_no_relaxed_return(house)
     assert_vents_first(house)
     assert_step_rules(house)
     assert_move_back_only_when_satisfied(house)
@@ -275,6 +319,7 @@ def test_when_the_load_drops_the_set_point_returns_to_baseline():
 
     assert min(r.setpoint for r in house.history) < BASELINE
     assert house.history[-1].setpoint == BASELINE
+    assert_no_relaxed_return(house, before=4 * HOUR)
     assert_vents_first(house)
     assert_step_rules(house)
     assert_move_back_only_when_satisfied(house)
@@ -297,6 +342,7 @@ def test_with_only_controlled_zones_open_the_set_point_returns_to_baseline():
     assert house.history[lowest].setpoint < BASELINE
     assert any(r.setpoint == BASELINE for r in house.history[lowest:]), "never back at the baseline"
     assert house.history[-1].setpoint == BASELINE + CONFIG.max_offset
+    assert_no_relaxed_return(house, before=evening)
     assert_vents_first(house)
     assert_step_rules(house)
     assert_move_back_only_when_satisfied(house)
@@ -450,3 +496,56 @@ def test_switching_off_after_a_lift_restores_the_starting_point():
     house.step()
 
     assert house.history[-1].setpoint_sent == NIGHT_BASELINE
+
+
+# #100: a night two degrees below the starting point, after a room went short
+# in the evening. Room A sits at its target with its damper part open; Rooms B
+# and C run cold at the lowest setting; the hall has no room sensor. The
+# aircon runs gently (a smaller output than the hot afternoons) and its return
+# air reads 3 °C warmer than the rooms. These temperatures are where the house
+# settles at 22 with 26 °C outside, so with the load flat nothing drifts.
+
+COLD_NIGHT_START = 24
+
+
+def cold_night(outside, minutes=10 * HOUR):
+    rooms = [
+        Room(1, "Room A", 22.0, 22.1, leak=0.008, damper=50),
+        Room(2, "Room B", 22.0, 21.3, leak=0.004, damper=30),
+        Room(3, "Room C", 22.0, 19.7, leak=0.003, damper=30),
+        Room(4, "Hall", None, 20.8, leak=0.006, damper=50),
+    ]
+    started = time.perf_counter()
+    house = House(rooms, setpoint=COLD_NIGHT_START - 2, outside=outside, return_offset=3.0,
+                  min_output=0.02, max_output=0.1)
+    house.runner.baseline = COLD_NIGHT_START  # kept from before the evening's moves, as across a restart
+    house.run(minutes)
+    assert time.perf_counter() - started < 1.0
+    return house
+
+
+def test_a_night_with_the_load_falling_steps_back_towards_the_start():
+    """Outside falls half a degree an hour: the cold rooms get colder while
+    Room A, within the short threshold of its target, keeps #76's move back
+    from firing. The relaxed move back steps the set-point up."""
+    house = cold_night(lambda minute: 26.0 - 0.5 * minute / HOUR)
+
+    steps = relaxed_steps(house)
+    assert steps, "no relaxed_return step"
+    first = steps[0]
+    assert (first.setpoint, first.setpoint_sent) == (COLD_NIGHT_START - 2, COLD_NIGHT_START - 1)
+    assert demand(house, first, 1) >= -CONFIG.short_threshold, "#76's move back alone could have fired"
+    assert all(r.setpoint_sent > r.setpoint for r in setpoint_moves(house)), "the set-point moved down"
+    assert house.history[-1].setpoint > COLD_NIGHT_START - 2
+    assert_step_rules(house, baseline=COLD_NIGHT_START)
+    assert_move_back_only_when_satisfied(house, baseline=COLD_NIGHT_START)
+    assert_no_hunting(house)
+
+
+def test_a_night_with_the_load_flat_takes_no_relaxed_step():
+    """The same night with 26 °C outside all night: Room A at its target and
+    two rooms cold, as on a settled hot afternoon, but nothing getting colder."""
+    house = cold_night(lambda minute: 26.0)
+
+    assert_no_relaxed_return(house)
+    assert setpoint_moves(house) == []
