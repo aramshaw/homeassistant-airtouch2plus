@@ -26,6 +26,9 @@ From 0.4.x: each zone's controls move onto the aircon device. Entity IDs don't c
 
 ## Room control
 
+> [!NOTE]
+> Room control is in active development. How it decides can change from one release to the next as it is tuned on real homes. Your saved settings are kept, but defaults and rules may change: each release's [changelog](CHANGELOG.md) entry says what changed and why. Feedback helps it improve. [Open an issue](https://github.com/aramshaw/homeassistant-airtouch2plus/issues) with what you expected, what it did, the `Room control status` reason and your tuning settings. Leave out IP addresses, hostnames and household data.
+
 Room control is optional. You don't need room sensors to use this integration: without them it works like any AirTouch 2+ integration, with the aircon, zones, dampers, favourites and the console temperature. Room control does nothing until you pick a sensor for a zone and turn on the `Room control` switch, which is off after install or upgrade. The switch, `Room control status` and `Suggested set-point` still appear; with the switch off they only show suggestions.
 
 Room control uses a temperature sensor in each room to manage that room's temperature. Dampers go first: rooms short of their target (too warm when cooling, too cool when heating) get more air, and rooms past it get less. Only when a room is still short with its damper fully open does it move the aircon's single set-point, a degree at a time. It moves the set-point back once every room is satisfied, or more slowly while the cold rooms keep getting colder.
