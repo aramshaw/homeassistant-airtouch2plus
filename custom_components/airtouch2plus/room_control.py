@@ -451,7 +451,8 @@ def supervise(
     elif state.relaxed_since is None:
         relaxed_since, relaxed_from = now, demands
     else:
-        # A room back from a pause during the wait starts from where it is.
+        # A room missing when the wait started (paused then) starts from its
+        # first reading; a room present at the start keeps its start value.
         relaxed_since, relaxed_from = state.relaxed_since, {**demands, **state.relaxed_from}
     carried = SetpointState(short_since, satisfied_since, lift_since, relaxed_since, relaxed_from)
 
