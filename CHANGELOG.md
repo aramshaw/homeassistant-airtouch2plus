@@ -4,6 +4,8 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [0.6.5.3] - 2026-12-24
+
 ### Changed
 - **Room control now works to your room targets only, and moves the aircon's set-point wherever they need it, the same way in cooling and heating** (#110). Before, it treated the set-point you started with as the place to go back to. On a cooling day with every room too cold and every damper at its lowest, it could sit at that set-point and do nothing (reason `at_baseline`) while the rooms kept getting colder. Now:
   - When the aircon turns on, the switch turns on or the aircon changes between cooling and heating, it opens the controlled dampers fully and sets the aircon to the average room target.
