@@ -8,13 +8,16 @@ With the Room control switch on, it sends each recommended damper change to
 its zone (#24) and the supervisor's set-point to the aircon (#25). Those are
 the only commands it sends: never a zone's or the aircon's power, mode or
 fan speed. Nothing is sent while a pause holds, before a fresh status has
-arrived since start-up or the last reconnect, to a zone whose damper was
-changed by hand within the manual hold time, or a set-point within the
-manual hold time of a set-point change made by hand.
+arrived since start-up or the last reconnect, or to a zone whose damper was
+changed by hand within the manual hold time.
 
-Switching off sends one command: the set-point back to the baseline, if room
-control had moved it or a set-point it sent lands afterwards. After that,
-nothing is sent while the switch is off.
+A start (#110) opens the controlled zones that are on fully and sends the
+average room target as the set-point. It comes when the aircon turns on or
+changes between cooling and heating with the switch on, or the switch turns on
+while the aircon runs. A Home Assistant restart, a reload or a reconnect is
+not a start.
+
+Switching off sends nothing: the set-point and the dampers stay as they are.
 """
 from __future__ import annotations
 
@@ -35,18 +38,19 @@ from homeassistant.helpers.event import (
 
 from .room_control import (
     DAMPER_STEP,
-    SETPOINT_MAX,
-    SETPOINT_MIN,
     Aircon,
     Mode,
     Reason,
+    SetpointRecommendation,
     SetpointState,
     Settings,
     Snapshot,
     Zone,
     ZoneState,
     _aircon_pause,
+    average_target,
     sensor_stale,
+    setpoint_limits,
     supervise,
     tick,
 )
@@ -65,12 +69,6 @@ PAUSED = "paused"
 # changes. The aircon occasionally ignores a control frame (#25).
 SETPOINT_RESEND_AFTER = 60.0  # seconds
 SETPOINT_TRIES = 3
-# A set-point sent counts as room control's own when the aircon reports it
-# within this long of its last send: longer than the 4 minutes within which
-# the client asks for a status. After that, a change to it is a manual one.
-# The wait runs only while connected with a fresh status: after a reconnect
-# it starts again from the first fresh status.
-SETPOINT_ECHO_WAIT = 300.0  # seconds
 
 # Reasons that mean the zone isn't being controlled at the moment.
 PAUSE_REASONS = frozenset({
@@ -89,10 +87,6 @@ def _damper_to_send(damper: int) -> int:
     of 0, and a 0% damper may close the zone: room control never turns a
     zone off."""
     return max(DAMPER_STEP, DAMPER_STEP * round(damper / DAMPER_STEP))
-
-
-def _valid_setpoint(value) -> bool:
-    return type(value) is int and SETPOINT_MIN <= value <= SETPOINT_MAX
 
 
 def _valid_damper(value) -> bool:
@@ -137,7 +131,7 @@ class RoomControlRunner:
         self.ac_id = next(iter(client.aircons_by_id))
         self._clock = clock
         self.enabled = False
-        self.baseline: int | None = None
+        self.average: int | None = None  # the average room target, whole degrees (#110)
         self.zones: dict[int, ZoneAdvice] = {}
         # Each controlled zone's room temperature minus its target, in °C to
         # 0.1 (#86). A zone whose room sensor can't be used isn't in it.
@@ -165,14 +159,10 @@ class RoomControlRunner:
         self._tries = 0  # sends of `_desired`
         self._last_send: float | None = None
         self._gave_up = False
-        # Each set-point sent and not failed, with when it was last sent,
-        # until it is echoed or `SETPOINT_ECHO_WAIT` passes.
-        self._setpoint_sent: dict[int, float] = {}
-        self._echo_wait_paused = False  # the connection dropped since the wait last ran
-        self._setpoint_hold_until: float | None = None  # manual hold of the set-point
-        self._restore_to: int | None = None  # the baseline to send back after switching off
-        # (baseline, set-points that keep it) saved before a restart
-        self._restored: tuple[int, set[int]] | None = None
+        self._start_due = False  # a start waits for a fresh status and a usable room (#110)
+        # The side the aircon last ran on, `Mode.OTHER` once it is seen off,
+        # None until it is known: what makes the next status a start.
+        self._side: Mode | None = None
         # A former spill zone the floor left open, after a restart or reload
         # that changed the spill zone setting (#93): zone id -> (its own
         # damper, the dampers the floor left it at).
@@ -216,50 +206,28 @@ class RoomControlRunner:
         self.settings = settings
         self.tick()
 
-    def set_enabled(self, enabled: bool) -> None:
-        """Switching on keeps the aircon's set-point as the baseline: while
-        off, the baseline follows the set-point (see `_supervise`). Switching
-        off ends any manual hold, and sends the baseline back once if room
-        control had moved the set-point or a set-point it sent may still
-        land (see `_send_restore`). Restoring the switch on at start-up sends
-        nothing until a fresh status arrives (see `_has_fresh_status`)."""
-        if self.enabled and not enabled:
-            current = self._current_setpoint()
-            if self.baseline is not None and current is not None and (
-                    current != self.baseline or self._unechoed(self._clock())):
-                self._restore_to = self.baseline
-        elif enabled and not self.enabled:
-            if self._restore_to is not None:
-                # Back on before the baseline went out: it is still the baseline.
-                self.baseline, self._restore_to = self._restore_to, None
+    def set_enabled(self, enabled: bool, *, start: bool = True) -> None:
+        """Switching on is a start (#110), unless the switch is only being
+        restored after a restart or reload (`start` False). Switching off
+        ends any manual hold and sends nothing."""
+        if enabled and not self.enabled and start:
+            self._start_due = True
         self.enabled = enabled
         if not enabled:
+            self._start_due = False
             self._hold_until.clear()
-            self._setpoint_hold_until = None
-            self._drop_desire()
         self.tick()
 
-    def restore(self, baseline, setpoint, sent=None) -> None:
-        """The baseline, the aircon's set-point and the set-point room
-        control sent and hadn't seen echoed, saved before a restart (see the
-        switch). If the aircon reports either set-point, the saved baseline
-        stays the baseline: the set-point may be room control's own move,
-        landing while Home Assistant was down. Otherwise someone changed it
-        meanwhile, and it becomes the baseline."""
-        if all(_valid_setpoint(v) for v in (baseline, setpoint)):
-            reported = {setpoint, sent} if _valid_setpoint(sent) else {setpoint}
-            self._restored = (baseline, reported)
+    def restore_last_move(self, moved) -> None:
+        """When the set-point last moved, saved before a restart or reload, so
+        the wait after it carries on. Bad or missing data is ignored."""
+        if type(moved) in (int, float) and math.isfinite(moved) and moved <= self._clock():
+            self._setpoint_state = SetpointState(last_move=moved)
 
-    def restore_pending(self, restore_to, setpoint, sent=None) -> None:
-        """With the switch restored to off: the baseline still waiting to go
-        back when Home Assistant stopped (see `_send_restore`). It waits
-        again, unless the aircon reports neither the saved set-point nor the
-        one room control sent: then someone changed it meanwhile, and
-        nothing goes back."""
-        if all(_valid_setpoint(v) for v in (restore_to, setpoint)):
-            reported = {setpoint, sent} if _valid_setpoint(sent) else {setpoint}
-            if self._current_setpoint() in reported:
-                self._restore_to = restore_to
+    @property
+    def last_move(self) -> float | None:
+        """When the set-point last moved, by room control or by hand."""
+        return self._setpoint_state.last_move
 
     def restore_spill(self, saved) -> None:
         """The own dampers saved before a restart or reload (see
@@ -303,23 +271,6 @@ class RoomControlRunner:
             for zone_id, own in sorted(owed.items()) if zone_id in groups
         ]
 
-    @property
-    def pending_restore(self) -> int | None:
-        """The baseline waiting to go back after switching off."""
-        return self._restore_to
-
-    @property
-    def last_setpoint(self) -> int | None:
-        """The aircon's set-point at the last tick."""
-        return self._last_setpoint
-
-    @property
-    def sent_setpoint(self) -> int | None:
-        """The set-point room control sent last, while it may still land.
-        Reading it changes nothing: Home Assistant reads it between ticks."""
-        unechoed, _ = self._echo_records(self._clock())
-        return max(unechoed, key=unechoed.get) if unechoed else None
-
     @callback
     def _on_timer(self, _now) -> None:
         self.tick()
@@ -330,13 +281,11 @@ class RoomControlRunner:
 
     @callback
     def _on_connection(self) -> None:
-        """Connected or disconnected: the statuses held now are old, and the
-        echo wait pauses until a fresh one arrives (see `_unechoed`)."""
+        """Connected or disconnected: the statuses held now are old."""
         self._ac_status_before = self.client.aircons_by_id[self.ac_id].status
         self._group_statuses_before = {
             zone_id: group.status for zone_id, group in self.client.groups_by_id.items()
         }
-        self._echo_wait_paused = True
 
     def _has_fresh_status(self) -> bool:
         """An aircon status and the zones' statuses have arrived since
@@ -357,14 +306,24 @@ class RoomControlRunner:
         and with it on, sends the damper changes and the set-point."""
         aircon = self.client.aircons_by_id[self.ac_id]
         now = self._clock()
+        self._watch_side(aircon)
+        rooms = self._controlled_rooms(now)
         held = self._held_zones(now)
-        snapshot = self._snapshot(aircon, now, held)
+        snapshot = self._snapshot(aircon, now, rooms, held)
+        self.average = average_target(snapshot.aircon.mode, rooms, now, self.settings.config)
         controlling = (
             self.enabled and _aircon_pause(snapshot.aircon) is None and self._has_fresh_status()
         )
+        starting = controlling and self._start_due and self.average is not None
+        if starting:
+            # A start ends any manual hold.
+            self._start_due = False
+            self._hold_until.clear()
+            held = set()
+            snapshot = self._snapshot(aircon, now, rooms, held)
 
         previous = self._zone_state
-        recommendations, zone_state = tick(snapshot, previous, self.settings.config)
+        recommendations, zone_state = tick(snapshot, previous, self.settings.config, start=starting)
         # An uncontrolled spill zone the floor can't use now (off, or held)
         # keeps its own damper for when it can (#93).
         spill_id = self.settings.spill_zone
@@ -406,11 +365,24 @@ class RoomControlRunner:
             else replace(state, last_change=previous.get(zone_id, ZoneState()).last_change)
             for zone_id, state in zone_state.items()
         }
-        self.setpoint = self._supervise(snapshot, controlling)
+        self.setpoint = self._supervise(snapshot, controlling, starting)
         self.status, self.reason = self._status(snapshot)
         self.off_target = self._off_target(now)
         for listener in list(self._listeners):
             listener()
+
+    def _watch_side(self, aircon) -> None:
+        """Turning on, or changing between cooling and heating, makes a start
+        due (#110). The first side seen doesn't: Home Assistant restarted while
+        the aircon ran. Passing through a mode room control doesn't serve and
+        back to the same side doesn't either."""
+        mode = _MODES.get(aircon.status.mode, Mode.OTHER)
+        if not aircon.is_on():
+            self._side = Mode.OTHER
+        elif mode is not Mode.OTHER:
+            if self.enabled and self._side not in (None, mode):
+                self._start_due = True
+            self._side = mode
 
     def _off_target(self, now: float) -> dict[int, float]:
         """Room minus target for each controlled zone, in any mode, whatever
@@ -536,108 +508,50 @@ class RoomControlRunner:
         set_point = self.client.aircons_by_id[self.ac_id].status.set_point
         return None if set_point is None else int(round(set_point))
 
-    def _supervise(self, snapshot: Snapshot, controlling: bool) -> SetpointAdvice | None:
+    def _supervise(self, snapshot: Snapshot, controlling: bool, starting: bool) -> SetpointAdvice | None:
         current = self._current_setpoint()
         if current is None:
             return None
         now = snapshot.now
         changed = self._last_setpoint is not None and current != self._last_setpoint
-        # The aircon echoing a set-point room control sent: late, or after a
-        # resend, it is still room control's own change.
-        own = current in self._unechoed(now)
-        # Advisory: the suggestion applied by hand.
-        applied = (
-            changed and not own and self._desired is None and self.setpoint is not None
-            and self.setpoint.change and current == self.setpoint.suggested
-        )
-        if not self.enabled:
-            self.baseline = current
-            if changed and not own:
-                self._restore_to = None  # changed by hand since switching off: it stays
-        elif self.baseline is None:
-            self.baseline = self._baseline_at_start(current)
-        elif changed and not own and not applied:
-            # Changed, and not by room control: a manual change. It becomes
-            # the baseline and wins for the manual hold time.
-            self.baseline = current
-            self._setpoint_hold_until = now + self.settings.manual_hold
-            self._setpoint_sent.clear()
-            self._drop_desire()
-        if own and current == self._desired:
-            self._setpoint_sent.clear()
-            self._drop_desire()  # echoed: done
-        if applied:
-            # The suggestion was applied: restart the timers, as a move does.
-            self._setpoint_state = SetpointState()
         self._last_setpoint = current
+        if current == self._desired:
+            self._drop_desire()  # echoed: done
+        elif changed:
+            # Changed by hand: it is the new current value, and room control
+            # carries on from it after the usual wait.
+            self._drop_desire()
+            self._setpoint_state = replace(self._setpoint_state, last_move=now)
+        if starting:
+            self._setpoint_state = SetpointState(last_move=now)
 
-        if self._setpoint_hold_until is not None and now >= self._setpoint_hold_until:
-            self._setpoint_hold_until = None
-        if self._setpoint_hold_until is not None:
-            self._setpoint_state = SetpointState()
-            return SetpointAdvice(current, current, False, Reason.MANUAL_HOLD)
+        rec, self._setpoint_state = supervise(
+            snapshot, current, self.average, self._setpoint_state, self.settings.config)
+        if starting:
+            rec = SetpointRecommendation(self.average, Reason.STARTED)
 
         if not controlling:
             self._drop_desire()
-            if not self.enabled:
-                self._send_restore(current, now)
-            # Nothing is applied here, so a suggested move must not restart
-            # the timers: the suggestion stays until it is applied or no
-            # longer holds, and other rooms' timers keep running meanwhile.
-            rec, self._setpoint_state = supervise(
-                snapshot, current, self.baseline, self._setpoint_state, self.settings.config,
-                restart_timers=False)
             suggested = current if rec.setpoint is None else rec.setpoint
             return SetpointAdvice(current, suggested, rec.setpoint is not None, rec.reason)
 
-        # Driving the set-point: until the aircon echoes it, the supervisor
-        # works from the set-point sent, not from the one still reported.
-        # Once given up, the next move is one step from the one reported.
-        working = current if self._desired is None or self._gave_up else self._desired
-        rec, self._setpoint_state = supervise(
-            snapshot, working, self.baseline, self._setpoint_state, self.settings.config)
-        if rec.reason is Reason.NO_ROOMS:
+        if rec.setpoint is not None:
             self._drop_desire()
-        elif rec.setpoint is not None:
-            self._drop_desire()
+            self._setpoint_state = replace(self._setpoint_state, last_move=now)
             if rec.setpoint != current:
                 self._desired, self._desired_reason = rec.setpoint, rec.reason
+        elif self._desired is not None and not self._within_limits(self._desired):
+            self._drop_desire()  # the targets changed, or no room is left
         if self._desired is None:
             return SetpointAdvice(current, current, False, rec.reason)
         self._send_setpoint(now)
-        reason = rec.reason if rec.setpoint is not None else self._desired_reason
-        return SetpointAdvice(current, self._desired, True, reason)
+        return SetpointAdvice(current, self._desired, True, self._desired_reason)
 
-    def _baseline_at_start(self, current: int) -> int:
-        restored, self._restored = self._restored, None
-        if restored is not None and current in restored[1]:
-            return restored[0]
-        return current
-
-    def _unechoed(self, now: float) -> dict[int, float]:
-        """The set-points sent that may still land: a record goes
-        `SETPOINT_ECHO_WAIT` after its last send, so after a pause a change
-        to that value is a manual one. The wait doesn't run while the
-        connection is down or a fresh status hasn't arrived since: a send
-        that landed before the link dropped shows on the first fresh status
-        after it, so the wait starts again from then."""
-        records, waiting = self._echo_records(now)
-        if waiting:
-            self._setpoint_sent, self._echo_wait_paused = records, False
-        return self._setpoint_sent
-
-    def _echo_records(self, now: float) -> tuple[dict[int, float], bool]:
-        """The records as `_unechoed` leaves them at `now`, and whether the
-        wait runs, without changing anything."""
-        if not self.client.connected or not self._has_fresh_status():
-            return self._setpoint_sent, False
-        records = (
-            dict.fromkeys(self._setpoint_sent, now) if self._echo_wait_paused
-            else self._setpoint_sent
-        )
-        return {
-            value: sent for value, sent in records.items() if now - sent < SETPOINT_ECHO_WAIT
-        }, True
+    def _within_limits(self, setpoint: int) -> bool:
+        if self.average is None:
+            return False
+        lower, upper = setpoint_limits(self.average, self.settings.config)
+        return lower <= setpoint <= upper
 
     def _drop_desire(self) -> None:
         self._desired = self._desired_reason = None
@@ -663,38 +577,16 @@ class RoomControlRunner:
             return
         self._tries += 1
         self._last_send = now
-        self._setpoint_sent[value] = now
         self.hass.async_create_task(
             self._async_set_setpoint(value), "AirTouch room control set-point")
 
-    def _send_restore(self, current: int, now: float) -> None:
-        """After switching off, send the baseline once: with the connection
-        up and a fresh status since start-up or the last reconnect, whether
-        the aircon is on or off (the command leaves its power and mode as
-        they are). Dropped if the set-point is changed by hand first. While
-        the aircon still reports the baseline and a set-point room control
-        sent may still land, it waits: if that one lands, the baseline goes
-        back after it."""
-        if self._restore_to is None or not self.client.connected or not self._has_fresh_status():
-            return
-        if self._restore_to == current and self._unechoed(now):
-            return
-        value, self._restore_to = self._restore_to, None
-        if value != current:
-            self.hass.async_create_task(
-                self._async_set_setpoint(value, restore=True), "AirTouch room control set-point")
-
-    async def _async_set_setpoint(self, value: int, restore: bool = False) -> None:
+    async def _async_set_setpoint(self, value: int) -> None:
         """Only the set-point: the aircon's power, mode and fan speed are
         left as they are. A failed send is logged once until a send
-        succeeds; it drops its record, so a change to that value counts as
-        a manual change. A failed restore is tried again on a later tick."""
+        succeeds; the resend on a later tick is the retry."""
         try:
             await self.client.aircons_by_id[self.ac_id].set_setpoint(value)
         except Exception as err:
-            self._setpoint_sent.pop(value, None)
-            if restore and not self.enabled and self._restore_to is None:
-                self._restore_to = value
             if self._setpoint_failing:
                 _LOGGER.debug("Room control could not set the set-point: %s", err)
             else:
@@ -718,7 +610,20 @@ class RoomControlRunner:
             return PAUSED, Reason.WAITING_FOR_STATUS
         return ACTIVE, None
 
-    def _snapshot(self, aircon, now: float, held: set[int]) -> Snapshot:
+    def _controlled_rooms(self, now: float) -> tuple[Zone, ...]:
+        """Every controlled zone, held or not, with its room's reading."""
+        rooms = []
+        for zone_id, zone in self.settings.controlled_zones.items():
+            group = self.client.groups_by_id.get(zone_id)
+            if group is not None:
+                temperature, reported_at = self._room(zone.sensor)
+                rooms.append(Zone(
+                    zone_id=zone_id, on=group.is_on(), damper=group.status.damp,
+                    temperature=temperature, reported_at=reported_at, target=zone.target,
+                ))
+        return tuple(rooms)
+
+    def _snapshot(self, aircon, now: float, rooms: tuple[Zone, ...], held: set[int]) -> Snapshot:
         """A held zone is left out of control, and its damper counts towards
         the airflow floor like an uncontrolled zone's. So does a spill zone
         that is held, and one that is off doesn't count: the floor then works
@@ -730,16 +635,6 @@ class RoomControlRunner:
         if spill_group is None or spill in held or not spill_group.is_on():
             spill = None
         spill_damper = spill_group.status.damp if spill is not None and spill not in controlled else None
-        zones = []
-        for zone_id, zone in controlled.items():
-            group = groups.get(zone_id)
-            if group is None or zone_id in held:
-                continue
-            temperature, reported_at = self._room(zone.sensor)
-            zones.append(Zone(
-                zone_id=zone_id, on=group.is_on(), damper=group.status.damp,
-                temperature=temperature, reported_at=reported_at, target=zone.target,
-            ))
         others = tuple(
             group.status.damp for zone_id, group in groups.items()
             if (zone_id not in controlled or zone_id in held) and group.is_on()
@@ -749,7 +644,7 @@ class RoomControlRunner:
         return Snapshot(
             now=now,
             aircon=Aircon(on=aircon.is_on(), connected=self.client.connected, mode=mode),
-            zones=tuple(zones),
+            zones=tuple(room for room in rooms if room.zone_id not in held),
             other_dampers=others,
             spill_zone=spill,
             spill_damper=spill_damper,
