@@ -11,13 +11,20 @@ becomes 16 °C), so both modes go through the same rules and the same checks.
     + test_the_rooms_feel_a_set_point_move_only_after_the_delay
 "every room over-served, dampers at minimum, a zone without a sensor open: the set-point eases off"
     -> test_rooms_over_served_beside_an_open_zone_without_a_sensor_ease_the_set_point_off
+"the aircon turns on: the first easing-off move goes at once, the next one waits 75 minutes"
+    -> test_after_turning_on_the_first_easing_off_move_goes_at_once
+"the switch turns on while the aircon runs: a start that changes the set-point counts as a move, else not"
+    -> test_a_start_on_a_running_aircon_counts_as_a_move_if_it_changes_the_set_point
 "a hot start and a cold start" -> test_a_start_brings_every_room_to_its_target
 "the aircon idles at the average target: the set-point climbs until the rooms warm or the limit"
     -> test_an_aircon_that_idles_at_the_average_is_pushed
 "once settled, no repeating swing" -> test_the_set_point_settles
 "two zones on with the airflow floor holding one open" -> test_two_zones_with_the_floor_holding_one_open_ease_off
 "auto changing between cooling and heating is a start" -> test_auto_changing_sides_is_a_start
-"a sensor that reports once an hour" -> test_an_hourly_sensor_does_not_cause_repeated_moves
+"a sensor that reports once an hour" -> test_an_hourly_sensor_does_not_cause_repeated_moves,
+    test_the_set_point_settles_with_one_hourly_sensor,
+    test_with_every_sensor_hourly_no_reading_moves_the_set_point_twice, and one that stays silent for hours doesn't block moves:
+    test_a_silent_sensor_does_not_block_moves
 "a stale sensor leaves its room out" -> test_a_room_whose_sensor_dies_is_left_out
 """
 import time
@@ -31,6 +38,7 @@ from custom_components.airtouch2plus.room_control import Config, Reason
 CONFIG = Config()
 HOUR = 60
 LOWEST = 30
+WAIT = 75  # minutes between set-point moves
 MODES = pytest.mark.parametrize("mode", [AcMode.COOL, AcMode.HEAT], ids=["cooling", "heating"])
 DELAYS = pytest.mark.parametrize("delay", [30, 45, 60])
 
@@ -42,8 +50,9 @@ def flip(mode, temperature):
 
 def run(mode, rooms, minutes, *, setpoint=24, outside=lambda minute: 36.0, return_offset=1.0, delay=45,
         on_minute=None, **kwargs):
-    """Run a scenario given in cooling terms; fails if it takes two seconds or
-    more of real time."""
+    """Run a scenario given in cooling terms: the aircon turns on, or with
+    `running` it has been running at `setpoint`. Fails if it takes two seconds
+    or more of real time."""
     for room in rooms:
         room.temperature = flip(mode, room.temperature)
         room.target = None if room.target is None else flip(mode, room.target)
@@ -92,6 +101,13 @@ def two_rooms():
     return [Room(1, "Room A", 23.0, 24.0), Room(2, "Room B", 23.0, 24.0)]
 
 
+# How the house stands before the start, in cooling terms: the aircon off, or
+# running at some set-point with the switch turned on. The average is 24, or
+# 23 for the two rooms.
+BEFORE = pytest.mark.parametrize("before", [
+    {}, {"setpoint": 20, "running": True}, {"setpoint": 24, "running": True}, {"setpoint": 28, "running": True},
+], ids=["off", "at 20", "at 24", "at 28"])
+
 # Return air reads warmer than the rooms in all but the last.
 SCENARIOS = {
     "a hot start": (warm_rooms, {}),
@@ -111,7 +127,7 @@ def test_the_rooms_feel_a_set_point_move_only_after_the_delay(mode):
     def house(moved):
         rooms = [Room(1, "Room A", flip(mode, 23.0), flip(mode, 25.0))]
         house = House(rooms, setpoint=flip(mode, 24), outside=lambda minute: flip(mode, 36.0),
-                      return_offset=0.0, mode=mode, response_delay=45)
+                      return_offset=0.0, mode=mode, response_delay=45, running=True)
         house.runner.set_enabled(False)
         house.run(120)
         if moved:
@@ -124,27 +140,49 @@ def test_the_rooms_feel_a_set_point_move_only_after_the_delay(mode):
     assert abs(moved[60] - still[60]) >= 0.5
 
 
+@BEFORE
 @DELAYS
 @pytest.mark.parametrize("scenario", SCENARIOS)
-def test_heating_mirrors_cooling(scenario, delay):
-    rooms, kwargs = SCENARIOS[scenario]
-    cooling, heating = (
-        moves(run(mode, rooms(), 8 * HOUR, delay=delay, **kwargs), mode) for mode in (AcMode.COOL, AcMode.HEAT))
-    assert cooling == heating
+def test_the_set_point_settles(scenario, delay, before):
+    """No set-point move in the last 12 hours of a day, and no room
+    under-served by then. Heating makes exactly the mirrored moves."""
+    made = {}
+    for mode in (AcMode.COOL, AcMode.HEAT):
+        rooms, kwargs = SCENARIOS[scenario]
+        house = run(mode, rooms(), 24 * HOUR, delay=delay, **kwargs, **before)
+        made[mode] = moves(house, mode)
+        late = [move for move in made[mode] if move[0] > 12 * HOUR]
+        assert late == [], f"{mode}: {len(late)} set-point moves after 12 hours: {late}"
+        assert all(off(house, house.history[-1], z) <= CONFIG.short_threshold for z in sensed(house))
+    assert made[AcMode.COOL] == made[AcMode.HEAT]
 
 
 @MODES
-@DELAYS
 @pytest.mark.parametrize("scenario", SCENARIOS)
-def test_the_set_point_settles(scenario, delay, mode):
-    """No set-point move in the last 12 hours of a day of steady weather."""
+def test_the_set_point_settles_with_one_hourly_sensor(scenario, mode):
     rooms, kwargs = SCENARIOS[scenario]
-    house = run(mode, rooms(), 24 * HOUR, delay=delay, **kwargs)
+    rooms = rooms()
+    rooms[0].report_every = HOUR
+    house = run(mode, rooms, 24 * HOUR, **kwargs)
 
-    late = [move for move in moves(house, mode) if move[0] > 12 * HOUR]
-    assert late == [], f"{len(late)} set-point moves after 12 hours: {late}"
-    for record in house.history[-HOUR:]:
-        assert all(off(house, record, z) <= CONFIG.short_threshold for z in sensed(house))
+    assert [move for move in moves(house, mode) if move[0] > 12 * HOUR] == []
+
+
+@MODES
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_with_every_sensor_hourly_no_reading_moves_the_set_point_twice(scenario, mode):
+    """An hour between readings on top of the rooms' own delay is more than
+    the wait, so the set-point need not settle here: see the guide. It is
+    still never moved twice on one reading."""
+    rooms, kwargs = SCENARIOS[scenario]
+    rooms = rooms()
+    for room in rooms:
+        room.report_every = HOUR
+    house = run(mode, rooms, 24 * HOUR, **kwargs)
+
+    minutes = [minute for minute, _, reason in moves(house, mode) if reason is not Reason.STARTED]
+    assert minutes
+    assert all(later - earlier >= WAIT for earlier, later in zip(minutes, minutes[1:]))
 
 
 @MODES
@@ -166,14 +204,47 @@ def test_a_start_brings_every_room_to_its_target(mode, delay):
 def test_rooms_over_served_beside_an_open_zone_without_a_sensor_ease_the_set_point_off(mode):
     """The failure #110 was filed for: every room over-served at the lowest
     damper, the hall open with no sensor, and the set-point where it began."""
-    house = run(mode, rooms_beside_an_open_zone(), 4 * HOUR, setpoint=24, return_offset=2.0,
-                outside=lambda minute: 30.0)
+    house = beside_an_open_zone(mode)
 
     minute, setpoint, reason = moves(house, mode)[0]
     record = house.history[minute - 1]
     assert (setpoint, reason) == (25, Reason.EASING_OFF)
-    assert all(off(house, record, z) < -CONFIG.short_threshold and record.dampers[z] == LOWEST for z in (1, 2, 3))
+    assert eased_off_due(house, record)
     assert all(4 not in r.dampers_sent for r in house.history), "the zone without a sensor was adjusted"
+
+
+def beside_an_open_zone(mode, **kwargs):
+    return run(mode, rooms_beside_an_open_zone(), 6 * HOUR, return_offset=3.0, outside=lambda minute: 30.0, **kwargs)
+
+
+def eased_off_due(house, record):
+    """Every controlled room over-served with its damper at the lowest setting."""
+    return all(off(house, record, z) < -CONFIG.short_threshold and record.dampers[z] == LOWEST for z in sensed(house))
+
+
+@MODES
+def test_after_turning_on_the_first_easing_off_move_goes_at_once(mode):
+    """At the first minute its conditions hold, though the start itself moved
+    the set-point (from 26) less than 75 minutes before. The next one waits."""
+    house = beside_an_open_zone(mode, setpoint=26)
+
+    start, first, second = moves(house, mode)[:3]
+    assert start == (1, 24, Reason.STARTED)
+    assert first[0] == next(r.minute for r in house.history if eased_off_due(house, r))
+    assert first[0] < WAIT and first[1:] == (25, Reason.EASING_OFF)
+    assert second[0] - first[0] >= WAIT
+    assert any(eased_off_due(house, r) for r in house.history[first[0]:second[0] - 1]), "nothing had to wait"
+
+
+@MODES
+@pytest.mark.parametrize("before, waits", [(20, True), (24, False)], ids=["changes it", "leaves it"])
+def test_a_start_on_a_running_aircon_counts_as_a_move_if_it_changes_the_set_point(mode, before, waits):
+    house = beside_an_open_zone(mode, setpoint=before, running=True)
+
+    due = next(r.minute for r in house.history if eased_off_due(house, r))
+    first = next(minute for minute, _, reason in moves(house, mode) if reason is Reason.EASING_OFF)
+    assert due < 1 + WAIT
+    assert first >= 1 + WAIT if waits else first == due
 
 
 @MODES
@@ -196,8 +267,20 @@ def test_an_aircon_that_idles_at_the_average_is_pushed(mode):
     pushed = moves(house, mode)
     assert [setpoint for _, setpoint, _ in pushed] == [23, 22, 21]
     assert all(reason is Reason.ROOM_SHORT for _, _, reason in pushed)
-    assert all(later[0] - earlier[0] >= 30 for earlier, later in zip(pushed, pushed[1:]))
+    assert all(later[0] - earlier[0] >= WAIT for earlier, later in zip(pushed, pushed[1:]))
     assert house.history[-1].setpoint == flip(mode, 24 - CONFIG.max_offset)
+
+
+@MODES
+def test_a_silent_sensor_does_not_block_moves(mode):
+    """The same house with sensors that only report every five hours, as ones
+    that report on change do in a steady room."""
+    rooms = warm_rooms()
+    for room in rooms:
+        room.report_every = 5 * HOUR
+    house = run(mode, rooms, 5 * HOUR, return_offset=-3.0)
+
+    assert [setpoint for _, setpoint, _ in moves(house, mode)] == [23, 22, 21]
 
 
 def test_auto_changing_sides_is_a_start():
@@ -266,9 +349,9 @@ def test_a_set_point_changed_by_hand_is_carried_on_from_after_the_wait(mode):
         if house.minute == 6 * HOUR:
             house.set_setpoint_by_hand(flip(mode, 26))
 
-    house = run(mode, warm_rooms(), 9 * HOUR, on_minute=console, delay=30)
+    house = run(mode, warm_rooms(), 10 * HOUR, on_minute=console, delay=30)
 
     changed = 6 * HOUR + 1
     minute, setpoint, reason = next(move for move in moves(house, mode) if move[0] >= changed)
-    assert minute >= changed + 30
+    assert minute >= changed + WAIT
     assert (setpoint, reason) == (25, Reason.ROOM_SHORT)

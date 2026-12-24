@@ -10,7 +10,8 @@ A simple model with made-up numbers, not a physics engine. Each minute:
   air is the damper-weighted mix of the open rooms plus `return_offset` (it
   reads warmer than the rooms).
 - The aircon works to the set-point of `response_delay` minutes ago (#83,
-  #110): the rooms feel a set-point move only that long after it.
+  #110): the rooms feel a set-point move only that long after it. One that
+  has just turned on works to its set-point at once.
 - Each open zone gets the output in proportion to its damper over the total
   of the open dampers.
 - A room's sensor reports every `report_every` minutes, and keeps its last
@@ -27,7 +28,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Callable
 
-from airtouch2.protocol.at2plus.enums import AcMode
+from airtouch2.protocol.at2plus.enums import AcMode, AcPower
 from test_room_control_runner import Clock, FakeAircon, FakeClient, FakeGroup, FakeHass, FakeStates
 
 from custom_components.airtouch2plus.room_control import Config, Reason, Settings, ZoneSettings
@@ -67,7 +68,9 @@ class Minute:
 
 
 class House:
-    """Rooms on one running aircon, with room control just switched on."""
+    """Rooms on one aircon. It is off until the first minute, then turns on
+    with the Room control switch already on; with `running`, it has been
+    running at `setpoint` and the switch turns on (#110)."""
 
     def __init__(
         self,
@@ -83,6 +86,7 @@ class House:
         spill_zone: int | None = None,  # the zone the airflow floor opens first (#93)
         mode: AcMode = AcMode.COOL,
         response_delay: int = 45,  # minutes before the rooms feel a set-point move
+        running: bool = False,
     ) -> None:
         self.rooms = {room.zone_id: room for room in rooms}
         self.setpoint = setpoint
@@ -99,7 +103,8 @@ class House:
 
         self.clock = Clock()
         self.client = FakeClient()
-        self.aircon = FakeAircon(self.client, mode=mode, set_point=float(setpoint))
+        self.aircon = FakeAircon(self.client, mode=mode, set_point=float(setpoint),
+                                 power=AcPower.ON if running else AcPower.OFF)
         self.groups = {
             room.zone_id: FakeGroup(self.client, room.zone_id, room.name, damp=room.damper)
             for room in rooms
@@ -130,6 +135,11 @@ class House:
     def felt_setpoint(self) -> float:
         """The set-point the aircon works to now."""
         return self._setpoints[max(0, len(self._setpoints) - 1 - self.response_delay)]
+
+    def turn_on(self) -> None:
+        """An aircon that was off has no old set-point the rooms still feel."""
+        self.aircon.status = SimpleNamespace(**{**vars(self.aircon.status), "power": AcPower.ON})
+        self._setpoints = []
 
     def output(self) -> float:
         """°C per minute, shared between the open rooms, cooling or heating."""
@@ -183,7 +193,10 @@ class House:
     def step(self) -> Minute:
         """One minute: the house warms or cools, the controller reports, room
         control ticks, and what it sent is applied."""
-        self._physics()
+        if self.aircon.is_on():
+            self._physics()
+        else:
+            self.turn_on()
         self.minute += 1
         self._setpoints.append(self.setpoint)
         self.clock.now += 60
