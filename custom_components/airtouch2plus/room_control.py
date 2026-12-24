@@ -67,14 +67,14 @@ class Config:
     """Tuning. A saved value is kept as it is: only unsaved ones get these.
 
     Gains are in damper % per °C (Kp) and % per °C per second (Ki). At the
-    defaults a room 0.5 °C off target crosses its damper's range in about half
-    an hour, no slower than the set-point moves (#110).
+    defaults a room 0.5 °C off target crosses its damper's range in about 40
+    minutes, faster than the set-point moves (#110).
     """
 
-    kp_cool: float = 20.0
-    ki_cool: float = 0.07
-    kp_heat: float = 20.0
-    ki_heat: float = 0.07
+    kp_cool: float = 15.0
+    ki_cool: float = 0.05
+    kp_heat: float = 15.0
+    ki_heat: float = 0.05
     deadband: float = 0.3  # °C either side of target
     min_interval: float = 300.0  # seconds between changes to one zone
     step: int = 5  # damper %

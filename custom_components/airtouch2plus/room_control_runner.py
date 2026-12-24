@@ -534,14 +534,15 @@ class RoomControlRunner:
             last_move = None if turned_on else now if current != self.average else self.last_move
             self._setpoint_state = SetpointState(last_move=last_move)
 
-        # Right after a start, the aircon still reports the old set-point and
-        # dampers: work from the set-point sent, and count a damper sent and
-        # not yet echoed as open as the wider of the two.
+        # A set-point sent and not yet echoed is the one to work from.
         working = current if self._desired is None or self._gave_up else self._desired
-        snapshot = replace(snapshot, zones=tuple(
-            replace(zone, damper=max(zone.damper, self._sent.get(zone.zone_id, 0))) for zone in snapshot.zones))
         rec, self._setpoint_state = supervise(
             snapshot, working, self.average, self._setpoint_state, self.settings.config)
+        if rec.reason is Reason.EASING_OFF and any(
+                self._sent.get(zone.zone_id, 0) > zone.damper for zone in snapshot.zones):
+            # A damper sent further open and not yet echoed isn't at its
+            # minimum: right after a start, the zones report the old ones.
+            rec = SetpointRecommendation(None, Reason.HOLDING)
         if starting:
             rec = SetpointRecommendation(self.average, Reason.STARTED)
 

@@ -145,7 +145,7 @@ views:
             state_content:
               - state
               - reason
-              - baseline
+              - average_target
           - type: markdown
             content: |
               {% set zones = state_attr('sensor.ac_aircon_room_control_status', 'zones') or {} %}
