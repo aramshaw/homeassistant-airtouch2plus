@@ -4,6 +4,21 @@ What changed for someone running this integration. Format: [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Changed
+- **Room control now works to your room targets only, and moves the aircon's set-point wherever they need it, the same way in cooling and heating** (#110). Before, it treated the set-point you started with as the place to go back to. On a cooling day with every room too cold and every damper at its lowest, it could sit at that set-point and do nothing (reason `at_baseline`) while the rooms kept getting colder. Now:
+  - When the aircon turns on, the switch turns on or the aircon changes between cooling and heating, it opens the controlled dampers fully and sets the aircon to the average room target.
+  - When every room is past its target with its damper at the lowest setting, the set-point moves a degree easier (up when cooling, down when heating).
+  - When a room is short of its target with its damper fully open and has stopped improving, the set-point moves a degree harder.
+  - Moves are at least 75 minutes apart, because the rooms take 30 to 60 minutes to feel one. The first easing-off move after the aircon turns on doesn't wait. A cold start where the aircon idles therefore climbs slowly.
+  - The furthest-move limit (3 °C by default) is measured from the average room target.
+- **Turning the Room control switch off now leaves the set-point where it is** (#110). Before, it sent the starting set-point back.
+- **A set-point you change by hand is now kept for 75 minutes, then room control carries on from it** (#110). Before, it became the new starting point and was held for the "manual change wins for" time. That setting now covers dampers only, and its label says so. To take over fully, turn the switch off.
+- **Dampers now react faster** (#110). A room 0.5 °C off target used to take about two hours to take its damper from the lowest setting to fully open; now it takes about 40 minutes. The default gains are 15 (was 10) and 0.05 (was 0.02), for cooling and heating. Tuning you saved is kept, and saving the tuning page saves every value shown. So if you saved it before, change the four gains there to use the new defaults.
+
+### Removed
+- **The two waits on the tuning page are gone** (#110): "Move the set-point once a room has been short for" and "Move the set-point back once every room has been satisfied for". The 75 minutes replaces them. Values you saved are ignored.
+- **The `Suggested set-point` sensor's `baseline` attribute is gone, and `average_target` (the average room target) is new** (#110). If you use the template dashboard, change `baseline` to `average_target` in the suggested set-point tile. The reasons `satisfied`, `at_baseline`, `spill_lift` and `relaxed_return` are gone. `started` and `easing_off` are new. Automations that use the old ones need updating.
+
 ## [0.6.5.2] - 2026-12-10
 
 ### Changed

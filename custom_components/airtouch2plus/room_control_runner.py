@@ -382,7 +382,7 @@ class RoomControlRunner:
             self._side = Mode.OTHER
         elif mode is not Mode.OTHER:
             before, self._side = self._side, mode
-            if self.enabled and before not in (None, mode):
+            if before not in (None, mode):
                 self._start_due = True
             return before is Mode.OTHER
         return False

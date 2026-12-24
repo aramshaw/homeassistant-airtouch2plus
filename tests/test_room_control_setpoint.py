@@ -29,6 +29,7 @@ from custom_components.airtouch2plus.room_control import (
     SetpointState,
     Snapshot,
     Zone,
+    ZoneState,
     average_target,
     config_from_options,
     supervise,
@@ -132,7 +133,8 @@ def test_a_start_leaves_off_and_stale_zones_alone(mode):
 @MODES
 def test_after_a_start_an_over_served_room_closes_from_fully_open(mode):
     """The loop carries on from 100, not from what the damper was before."""
-    _, state = tick(snap(mode, [room(mode, -1.0, LOW)]), {}, CONFIG, start=True)
+    before = {1: ZoneState(integral=LOW, last_tick=-60.0)}
+    _, state = tick(snap(mode, [room(mode, -1.0, LOW)]), before, CONFIG, start=True)
     now = CONFIG.min_interval
     recs, _ = tick(snap(mode, [room(mode, -1.0, 100, now=now)], now), state, CONFIG)
 

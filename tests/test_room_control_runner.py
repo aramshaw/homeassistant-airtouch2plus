@@ -1552,6 +1552,8 @@ def test_a_start_ends_a_manual_hold(tracker):
 
     assert damper_sends(sys, 1) == [100]
     assert sys.runner.zones[1].reason.value == "started"
+    run(sys, 60, temperature=22.0)
+    assert sys.runner.zones[1].reason.value != "manual_hold"
 
 
 def test_a_start_leaves_a_zone_that_is_off_alone_and_out_of_the_average(tracker):
@@ -1646,6 +1648,19 @@ def test_before_the_starts_echo_nothing_moves_the_set_point_on(tracker):
     run(sys, 120, temperature=20.0)
 
     assert set(setpoints_sent(sys)) == {22}
+
+
+def test_easing_off_before_the_starts_echo_steps_from_the_set_point_sent(tracker):
+    """The zones echo the start but the aircon still reports 26: easing off
+    is a step from the average, 22, not from 26."""
+    sys = make_off(set_point=26, config=tuned(min_interval=60.0, kp_cool=50.0))
+    report_aircon(sys, power=AcPower.ON)
+    for _ in range(3):  # opens, then closes to the lowest setting in one go
+        run(sys, 60, temperature=20.0)
+        echo(sys)
+
+    assert damper_sends(sys, 1) == [100, _lowest(Config())]
+    assert setpoints_sent(sys) == [22, 22, 23]
 
 
 # Moves
