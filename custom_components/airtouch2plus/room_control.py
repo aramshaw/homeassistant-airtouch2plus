@@ -154,14 +154,23 @@ class Recommendation:
 
 
 @dataclass(frozen=True)
+class Watch:
+    """A room watched to tell whether it is still improving. `readings` holds
+    its (time, temperature) at each change over the last SETPOINT_WAIT;
+    `target` and `seen` are its target and the time when last watched."""
+
+    target: float
+    seen: float
+    readings: tuple[tuple[float, float], ...] = ()
+
+
+@dataclass(frozen=True)
 class SetpointState:
     """What the supervisor carries between ticks. `last_move` is when the
-    set-point last moved, by room control or by hand: the caller sets it.
-    `readings` holds each room's (time, temperature) at each change over the
-    last SETPOINT_WAIT, to tell whether it is still improving."""
+    set-point last moved, by room control or by hand: the caller sets it."""
 
     last_move: float | None = None
-    readings: Mapping[int, tuple[tuple[float, float], ...]] = field(default_factory=dict)
+    watches: Mapping[int, Watch] = field(default_factory=dict)  # by zone id
 
 
 @dataclass(frozen=True)
@@ -186,6 +195,9 @@ DAMPER_STEP = 5
 # which means at least IMPROVING °C nearer its target.
 SETPOINT_WAIT = 4500.0
 IMPROVING = 0.3
+# A lost connection or a room sensor that can't be used for up to this long,
+# in seconds, doesn't restart a room's watch.
+WATCH_GAP = 900.0
 
 # Keys in the config entry's options (#22). Tuning values are stored under
 # Config's field names. Defined here, beside the parser, and re-exported by
@@ -406,25 +418,31 @@ def supervise(
     """
     now = snapshot.now
     pause = _aircon_pause(snapshot.aircon)
+    if pause is Reason.DISCONNECTED:
+        return SetpointRecommendation(None, pause), state
     if pause is not None:
-        return SetpointRecommendation(None, pause), replace(state, readings={})
+        return SetpointRecommendation(None, pause), replace(state, watches={})
     mode = snapshot.aircon.mode
     rooms = [z for z in snapshot.zones if _zone_pause(z, now, config) is None]
-    if not rooms or average is None:
-        return SetpointRecommendation(None, Reason.NO_ROOMS), replace(state, readings={})
-    state = replace(state, readings={
-        z.zone_id: _add_reading(state.readings.get(z.zone_id, ()), z, now) for z in rooms
+    # A room that is on with no usable reading keeps its watch as it was.
+    state = replace(state, watches={
+        **{z.zone_id: state.watches[z.zone_id] for z in snapshot.zones if z.on and z.zone_id in state.watches},
+        **{z.zone_id: _watch(state.watches.get(z.zone_id), z, now) for z in rooms},
     })
+    if not rooms or average is None:
+        return SetpointRecommendation(None, Reason.NO_ROOMS), state
 
     margin = config.short_threshold + _EPSILON
     stuck = [
         z for z in rooms
-        if z.damper >= 100 and _demand(mode, z) > margin and not _improving(mode, z, state.readings[z.zone_id], now)
+        if z.damper >= 100 and _demand(mode, z) > margin and not _improving(mode, z, state.watches[z.zone_id].readings, now)
     ]
-    # A damper the airflow floor holds open counts as at its minimum: the
-    # floor, not the room, is why it is open (#75).
+    # The runner never sends a damper below DAMPER_STEP. One the airflow floor
+    # holds open counts as at its minimum: the floor, not the room, is why it
+    # is open (#75).
+    lowest = max(DAMPER_STEP, _lowest(config))
     over_served = all(
-        _demand(mode, z) < -margin and z.damper <= max(_lowest(config), _floor_need(snapshot, z, config))
+        _demand(mode, z) < -margin and z.damper <= max(lowest, _floor_need(snapshot, z, config))
         for z in rooms
     )
     easier = 1 if mode is Mode.COOL else -1
@@ -444,15 +462,17 @@ def supervise(
     return SetpointRecommendation(target, reason), state
 
 
-def _add_reading(
-    readings: tuple[tuple[float, float], ...], zone: Zone, now: float,
-) -> tuple[tuple[float, float], ...]:
-    """The room's readings with this one, if it changed, less those older than
-    the one that held SETPOINT_WAIT ago."""
+def _watch(watch: Watch | None, zone: Zone, now: float) -> Watch:
+    """The room's watch with this reading added, if it changed, less those
+    older than the one that held SETPOINT_WAIT ago. It starts afresh when the
+    target changed (#110: the room has had no time to follow it), or after a
+    gap longer than WATCH_GAP."""
+    readings = watch.readings if (
+        watch is not None and watch.target == zone.target and now - watch.seen <= WATCH_GAP) else ()
     if not readings or zone.temperature != readings[-1][1]:
         readings += ((now, zone.temperature),)
     old = sum(when <= now - SETPOINT_WAIT for when, _ in readings)
-    return readings[max(0, old - 1):]
+    return Watch(zone.target, now, readings[max(0, old - 1):])
 
 
 def _improving(mode: Mode, zone: Zone, readings: tuple[tuple[float, float], ...], now: float) -> bool:

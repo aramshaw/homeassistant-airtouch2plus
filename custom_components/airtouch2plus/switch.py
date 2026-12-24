@@ -32,7 +32,8 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
     nothing until a fresh status has arrived.
 
     When the set-point last moved is saved with the switch's state, so the
-    wait after a move carries on through a restart or a reload. So are the own
+    wait after a move carries on through a restart or a reload. So are the
+    set-points it knows of, to tell one changed by hand meanwhile, and the own
     dampers of zones the airflow floor holds open (#93)."""
 
     _attr_should_poll = False
@@ -64,6 +65,7 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
     def extra_restore_state_data(self) -> ExtraStoredData:
         return RestoredExtraData({
             "moved": self._runner.last_move,
+            "setpoints": self._runner.known_setpoints,
             "spill": self._runner.spill_dampers,
         })
 
@@ -76,4 +78,5 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
                 saved = extra.as_dict()
                 self._runner.restore_spill(saved.get("spill"))
                 self._runner.restore_last_move(saved.get("moved"))
+                self._runner.restore_setpoints(saved.get("setpoints"))
         self._runner.set_enabled(last is not None and last.state == STATE_ON, start=False)

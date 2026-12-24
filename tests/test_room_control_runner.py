@@ -530,9 +530,7 @@ def _stuck_room(sys):
     sys.client.groups_by_id[1].status.damp = 100
     sys.states.set(ROOM_A, 25.0)
     sys.runner.set_enabled(True, start=False)
-    sys.clock.now += WAIT
-    sys.states.set(ROOM_A, 25.0)
-    sys.runner.tick()
+    run(sys, WAIT)
 
 
 def test_the_suggested_set_point_follows_the_supervisor(tracker):
@@ -1674,6 +1672,20 @@ def test_an_aircon_that_turned_on_with_the_switch_off_was_already_running(tracke
     assert sys.runner.last_move == sys.clock.now
 
 
+def test_changing_sides_after_the_aircon_turned_on_is_a_start_on_a_running_aircon(tracker):
+    sys = make_off(set_point=22, zones={1: ZoneSettings(sensor=ROOM_A, target=22.5)})
+    report_aircon(sys, power=AcPower.ON)
+    run(sys, 60, temperature=22.5)
+    assert sys.runner.last_move is None
+
+    set_setpoint(sys, 23)  # the start's echo
+    report_aircon(sys, mode=AcMode.HEAT)
+    run(sys, 60, temperature=22.5)
+
+    assert setpoints_sent(sys) == [23, 22]
+    assert sys.runner.last_move == sys.clock.now
+
+
 def test_a_start_that_leaves_the_set_point_keeps_the_wait_of_the_move_before(tracker):
     """Switched off and on again 10 minutes after a change by hand to the
     average: the rooms still feel the set-point before it."""
@@ -1800,6 +1812,7 @@ def test_turning_off_drops_the_set_point_a_lost_connection_kept(tracker, off):
     if off != "switch":
         report_aircon(sys, **({"power": AcPower.OFF} if off == "aircon" else {"mode": AcMode.FAN}))
     run(sys, 60, temperature=22.0)
+    assert sys.runner.known_setpoints == [20]
     if off == "mode":
         report_aircon(sys, mode=AcMode.COOL)
     run(sys, 300, temperature=22.0)
