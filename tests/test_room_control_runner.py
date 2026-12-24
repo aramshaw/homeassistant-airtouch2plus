@@ -1442,8 +1442,8 @@ def test_the_runner_only_sets_dampers_and_leaves_an_off_zone_alone(tracker):
 # Issue #25: the set-point
 
 
-SHORT = Config().short_time
-SATISFIED = Config().satisfied_time
+SHORT = 600.0
+SATISFIED = 1200.0
 
 
 def setpoints_sent(sys):
