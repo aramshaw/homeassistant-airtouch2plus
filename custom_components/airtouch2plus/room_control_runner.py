@@ -306,7 +306,7 @@ class RoomControlRunner:
         and with it on, sends the damper changes and the set-point."""
         aircon = self.client.aircons_by_id[self.ac_id]
         now = self._clock()
-        self._watch_side(aircon)
+        turned_on = self._watch_side(aircon)
         rooms = self._controlled_rooms(now)
         held = self._held_zones(now)
         snapshot = self._snapshot(aircon, now, rooms, held)
@@ -365,24 +365,27 @@ class RoomControlRunner:
             else replace(state, last_change=previous.get(zone_id, ZoneState()).last_change)
             for zone_id, state in zone_state.items()
         }
-        self.setpoint = self._supervise(snapshot, controlling, starting)
+        self.setpoint = self._supervise(snapshot, controlling, starting, turned_on)
         self.status, self.reason = self._status(snapshot)
         self.off_target = self._off_target(now)
         for listener in list(self._listeners):
             listener()
 
-    def _watch_side(self, aircon) -> None:
+    def _watch_side(self, aircon) -> bool:
         """Turning on, or changing between cooling and heating, makes a start
         due (#110). The first side seen doesn't: Home Assistant restarted while
         the aircon ran. Passing through a mode room control doesn't serve and
-        back to the same side doesn't either."""
+        back to the same side doesn't either. Returns whether the aircon has
+        turned on since the last tick."""
         mode = _MODES.get(aircon.status.mode, Mode.OTHER)
         if not aircon.is_on():
             self._side = Mode.OTHER
         elif mode is not Mode.OTHER:
-            if self.enabled and self._side not in (None, mode):
+            before, self._side = self._side, mode
+            if self.enabled and before not in (None, mode):
                 self._start_due = True
-            self._side = mode
+            return before is Mode.OTHER
+        return False
 
     def _off_target(self, now: float) -> dict[int, float]:
         """Room minus target for each controlled zone, in any mode, whatever
@@ -508,7 +511,9 @@ class RoomControlRunner:
         set_point = self.client.aircons_by_id[self.ac_id].status.set_point
         return None if set_point is None else int(round(set_point))
 
-    def _supervise(self, snapshot: Snapshot, controlling: bool, starting: bool) -> SetpointAdvice | None:
+    def _supervise(
+        self, snapshot: Snapshot, controlling: bool, starting: bool, turned_on: bool,
+    ) -> SetpointAdvice | None:
         current = self._current_setpoint()
         if current is None:
             return None
@@ -523,10 +528,20 @@ class RoomControlRunner:
             self._drop_desire()
             self._setpoint_state = replace(self._setpoint_state, last_move=now)
         if starting:
-            self._setpoint_state = SetpointState(last_move=now)
+            # An aircon that just turned on has no old set-point for the rooms
+            # to be feeling still. One already running does, so a start that
+            # changes it counts as a move.
+            last_move = None if turned_on else now if current != self.average else self.last_move
+            self._setpoint_state = SetpointState(last_move=last_move)
 
+        # Right after a start, the aircon still reports the old set-point and
+        # dampers: work from the set-point sent, and count a damper sent and
+        # not yet echoed as open as the wider of the two.
+        working = current if self._desired is None or self._gave_up else self._desired
+        snapshot = replace(snapshot, zones=tuple(
+            replace(zone, damper=max(zone.damper, self._sent.get(zone.zone_id, 0))) for zone in snapshot.zones))
         rec, self._setpoint_state = supervise(
-            snapshot, current, self.average, self._setpoint_state, self.settings.config)
+            snapshot, working, self.average, self._setpoint_state, self.settings.config)
         if starting:
             rec = SetpointRecommendation(self.average, Reason.STARTED)
 
@@ -537,7 +552,8 @@ class RoomControlRunner:
 
         if rec.setpoint is not None:
             self._drop_desire()
-            self._setpoint_state = replace(self._setpoint_state, last_move=now)
+            if not starting:
+                self._setpoint_state = replace(self._setpoint_state, last_move=now)
             if rec.setpoint != current:
                 self._desired, self._desired_reason = rec.setpoint, rec.reason
         elif self._desired is not None and not self._within_limits(self._desired):

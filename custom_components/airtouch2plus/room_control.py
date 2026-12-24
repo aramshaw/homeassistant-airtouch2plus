@@ -157,8 +157,8 @@ class Recommendation:
 class SetpointState:
     """What the supervisor carries between ticks. `last_move` is when the
     set-point last moved, by room control or by hand: the caller sets it.
-    `readings` holds each room's recent (time, temperature) readings, to tell
-    whether it is still improving."""
+    `readings` holds each room's (time, temperature) at each change over the
+    last SETPOINT_WAIT, to tell whether it is still improving."""
 
     last_move: float | None = None
     readings: Mapping[int, tuple[tuple[float, float], ...]] = field(default_factory=dict)
@@ -179,15 +179,12 @@ SETPOINT_MAX = 35
 # so is the damper step setting (#71).
 DAMPER_STEP = 5
 
-# The set-point's pace (#110), seconds. After a move, the next one waits
-# SETPOINT_WAIT and a new reading from the room that decides it, but no more
-# than SETPOINT_WAIT_MAX: a steady sensor that only reports on change can stay
-# silent for hours.
-SETPOINT_WAIT = 1800.0
-SETPOINT_WAIT_MAX = 3600.0
-
-# A room that moved at least this far towards its target over SETPOINT_WAIT is
-# still improving (#110). °C.
+# How long the set-point stays put after a move, in either direction, seconds
+# (#110). The rooms take 30 to 60 minutes to feel a move, so a shorter wait
+# sends the next one before the last has shown, and the set-point swings. It
+# is also how long a room is watched to tell whether it is still improving,
+# which means at least IMPROVING °C nearer its target.
+SETPOINT_WAIT = 4500.0
 IMPROVING = 0.3
 
 # Keys in the config entry's options (#22). Tuning values are stored under
@@ -432,9 +429,9 @@ def supervise(
     )
     easier = 1 if mode is Mode.COOL else -1
     if stuck:
-        way, reason, due = -easier, Reason.ROOM_SHORT, any(_wait_over(z, state.last_move, now) for z in stuck)
+        way, reason = -easier, Reason.ROOM_SHORT
     elif over_served:
-        way, reason, due = easier, Reason.EASING_OFF, all(_wait_over(z, state.last_move, now) for z in rooms)
+        way, reason = easier, Reason.EASING_OFF
     else:
         return SetpointRecommendation(None, Reason.HOLDING), state
 
@@ -442,47 +439,29 @@ def supervise(
     target = min(upper, max(lower, setpoint + way * config.setpoint_step))
     if (target - setpoint) * way <= 0:
         return SetpointRecommendation(None, Reason.AT_LIMIT), state
-    if not due:
+    if state.last_move is not None and now - state.last_move < SETPOINT_WAIT:
         return SetpointRecommendation(None, Reason.HOLDING), state
     return SetpointRecommendation(target, reason), state
-
-
-def _wait_over(zone: Zone, last_move: float | None, now: float) -> bool:
-    """The wait after a set-point move is over, as far as this room's sensor goes."""
-    if last_move is None or now - last_move >= SETPOINT_WAIT_MAX:
-        return True
-    return now - last_move >= SETPOINT_WAIT and zone.reported_at > last_move
-
-
-def _window_end(zone: Zone, now: float) -> float:
-    """When the room's temperature is known up to: its last report, or now
-    once the sensor has been silent so long that the room must be steady. A
-    sensor that reports once an hour is then judged from reading to reading,
-    not on the reading it repeats in between."""
-    return zone.reported_at if now - zone.reported_at < SETPOINT_WAIT_MAX else now
 
 
 def _add_reading(
     readings: tuple[tuple[float, float], ...], zone: Zone, now: float,
 ) -> tuple[tuple[float, float], ...]:
-    """The room's readings with its latest one, less those too old to need.
-    The first counts from now, whenever it was reported."""
-    if not readings:
-        return ((now, zone.temperature),)
-    if zone.reported_at > readings[-1][0]:
-        readings += ((zone.reported_at, zone.temperature),)
-    before = [r for r in readings if r[0] <= _window_end(zone, now) - SETPOINT_WAIT]
-    return readings[max(0, len(before) - 1):]
+    """The room's readings with this one, if it changed, less those older than
+    the one that held SETPOINT_WAIT ago."""
+    if not readings or zone.temperature != readings[-1][1]:
+        readings += ((now, zone.temperature),)
+    old = sum(when <= now - SETPOINT_WAIT for when, _ in readings)
+    return readings[max(0, old - 1):]
 
 
 def _improving(mode: Mode, zone: Zone, readings: tuple[tuple[float, float], ...], now: float) -> bool:
-    """The room moved at least IMPROVING towards its target over the last
-    SETPOINT_WAIT, or hasn't been watched that long."""
+    """The room is at least IMPROVING nearer its target than SETPOINT_WAIT
+    ago, or hasn't been watched that long."""
     since, temperature = readings[0]
-    if since > _window_end(zone, now) - SETPOINT_WAIT:
+    if since > now - SETPOINT_WAIT:
         return True
-    gained = temperature - zone.temperature if mode is Mode.COOL else zone.temperature - temperature
-    return gained >= IMPROVING - _EPSILON
+    return _demand(mode, replace(zone, temperature=temperature)) - _demand(mode, zone) >= IMPROVING - _EPSILON
 
 
 def _aircon_pause(aircon: Aircon) -> Reason | None:

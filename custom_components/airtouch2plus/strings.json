@@ -62,7 +62,7 @@
           "short_threshold": "With its damper fully open, a room more than this too warm (cooling) or too cool (heating) that has stopped improving moves the set-point to work harder. Every room more than this the other way, with dampers at their lowest, moves it to ease off.",
           "setpoint_step": "How far each set-point move goes, in whole degrees.",
           "max_offset": "The furthest room control moves the set-point from the average target of the rooms it controls, either way. If a room stays off target with the set-point at this limit, raise it.",
-          "manual_hold": "With the switch on, after you change a controlled zone's damper yourself, room control leaves it alone for this long. 0 means no hold. A set-point you change yourself is kept for 30 minutes, whatever this is."
+          "manual_hold": "With the switch on, after you change a controlled zone's damper yourself, room control leaves it alone for this long. 0 means no hold. A set-point you change yourself is kept for 75 minutes, whatever this is."
         }
       }
     },

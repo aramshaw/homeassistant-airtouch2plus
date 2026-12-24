@@ -51,7 +51,7 @@
                     "ki_heat": "As the cooling integral gain, when heating.",
                     "kp_cool": "How far the damper moves per degree a room is off target, when cooling. Higher reacts harder; too high and dampers swing back and forth.",
                     "kp_heat": "As the cooling proportional gain, when heating.",
-                    "manual_hold": "With the switch on, after you change a controlled zone's damper yourself, room control leaves it alone for this long. 0 means no hold. A set-point you change yourself is kept for 30 minutes, whatever this is.",
+                    "manual_hold": "With the switch on, after you change a controlled zone's damper yourself, room control leaves it alone for this long. 0 means no hold. A set-point you change yourself is kept for 75 minutes, whatever this is.",
                     "max_offset": "The furthest room control moves the set-point from the average target of the rooms it controls, either way. If a room stays off target with the set-point at this limit, raise it.",
                     "min_interval": "With the switch on, a zone gets at most one damper change in this time. The minimum total damper doesn't wait for it.",
                     "setpoint_step": "How far each set-point move goes, in whole degrees.",
