@@ -195,6 +195,16 @@ def test_a_damper_below_the_lowest_setting_counts(mode):
     assert decide(mode, [room(mode, -2.0, LOW - 10)]) == (easier(mode), Reason.EASING_OFF)
 
 
+@MODES
+@pytest.mark.parametrize("zone_min", [0, 5])
+@pytest.mark.parametrize("damper, eases", [(5, True), (10, False)])
+def test_with_a_lowest_setting_of_0_the_lowest_damper_sent_counts(mode, zone_min, damper, eases):
+    """Room control never sends a damper below 5%."""
+    setpoint, _ = decide(mode, [room(mode, -2.0, damper)], config=replace(CONFIG, zone_min=zone_min))
+
+    assert setpoint == (easier(mode) if eases else None)
+
+
 # A damper the airflow floor (100% in total) holds open (#75)
 
 
@@ -376,7 +386,7 @@ def test_a_set_point_outside_the_limits_never_moves_the_wrong_way(mode):
     """8 °C easier than the average, by hand or after a target change: easing
     off doesn't bring it back in. A push does, straight to the limit."""
     outside = easier(mode, 8)
-    watched = SetpointState(readings={1: ((0.0, room(mode, 2.0, 100).temperature),)})
+    _, _, watched = supervise_for(mode, stuck(mode), minutes=74)
 
     assert decide(mode, [room(mode, -2.0, LOW)], setpoint=outside) == (None, Reason.AT_LIMIT)
     assert decide(mode, [room(mode, 2.0, 100, now=WAIT)], setpoint=outside, state=watched, now=WAIT) == (
@@ -392,26 +402,103 @@ def test_a_set_point_outside_the_limits_never_moves_the_wrong_way(mode):
 ], ids=["off", "stale", "no reading"])
 def test_a_room_left_out_neither_pushes_nor_blocks_easing_off(mode, left_out):
     out_of_it = room(mode, 5.0, 100, 1, **left_out)
-    state = SetpointState(readings={1: ((-WAIT, room(mode, 5.0, 100).temperature),)})
+    _, _, state = supervise_for(mode, stuck(mode, 5.0), minutes=74)
+    over = room(mode, -2.0, LOW, 2, now=WAIT)
 
-    assert decide(mode, [out_of_it, room(mode, -2.0, LOW, 2)], state=state) == (easier(mode), Reason.EASING_OFF)
-    assert decide(mode, [out_of_it], state=state) == (None, Reason.NO_ROOMS)
+    assert decide(mode, [out_of_it, over], state=state, now=WAIT) == (easier(mode), Reason.EASING_OFF)
+    assert decide(mode, [out_of_it], state=state, now=WAIT) == (None, Reason.NO_ROOMS)
+
+
+# What a room's 75 minute watch survives: a stuck room is seen for an hour, then
+# comes a gap, then it is back.
+OFF = {"on": False}
+STALE = {"reported_at": -CONFIG.stale_after - 1}
+NO_READING = {"temperature": None, "reported_at": None}
+
+
+def push_after_a_gap(mode, gap, aircon, zone, reason):
+    """The minute of the push, with the last tick before the gap at minute 60
+    and the first after it `gap` minutes later."""
+    _, _, state = supervise_for(mode, stuck(mode), minutes=60)
+    for minute in range(61, 60 + gap):
+        rooms = [replace(z, **zone) for z in stuck(mode)(minute)] if zone is not None else []
+        rec, state = supervise(snap(**{"mode": mode, "rooms": rooms, "now": minute * 60.0, **aircon}), 22, 22, state)
+        assert (rec.setpoint, rec.reason) == (None, reason)
+    out, _, _ = supervise_for(mode, stuck(mode), minutes=100, start=60 + gap, state=state)
+    return out[0][0]
+
+
+GAPS = pytest.mark.parametrize("aircon, zone, reason", [
+    ({"connected": False}, {}, Reason.DISCONNECTED),
+    ({}, NO_READING, Reason.NO_ROOMS),
+    ({}, STALE, Reason.NO_ROOMS),
+], ids=["disconnected", "no reading", "stale"])
 
 
 @MODES
-@pytest.mark.parametrize("pause, reason", [
-    ({"on": False}, Reason.AIRCON_OFF), ({"connected": False}, Reason.DISCONNECTED),
-    ({"mode": Mode.OTHER}, Reason.MODE_NOT_SERVED), ({"rooms": []}, Reason.NO_ROOMS),
-])
-def test_a_pause_moves_nothing_and_watches_the_rooms_afresh(mode, pause, reason):
-    _, _, state = supervise_for(mode, stuck(mode), minutes=74)
-    now = 75 * 60.0
-    paused = snap(**{"mode": mode, "rooms": stuck(mode)(75), "now": now, **pause})
-    rec, state = supervise(paused, 22, 22, state, CONFIG)
-    assert (rec.setpoint, rec.reason) == (None, reason)
+@GAPS
+def test_a_short_gap_does_not_restart_a_rooms_watch(mode, aircon, zone, reason):
+    assert push_after_a_gap(mode, 15, aircon, zone, reason) == 75
 
-    out, _, _ = supervise_for(mode, stuck(mode), minutes=80, start=76, state=state)
-    assert [minute for minute, _, _ in out] == [76 + 75]
+
+@MODES
+@GAPS
+def test_a_gap_over_15_minutes_restarts_a_rooms_watch(mode, aircon, zone, reason):
+    assert push_after_a_gap(mode, 16, aircon, zone, reason) == 60 + 16 + 75
+
+
+@MODES
+@pytest.mark.parametrize("aircon, zone, reason", [
+    (OFF, {}, Reason.AIRCON_OFF),
+    ({"mode": Mode.OTHER}, {}, Reason.MODE_NOT_SERVED),
+    ({}, OFF, Reason.NO_ROOMS),
+    ({}, None, Reason.NO_ROOMS),
+], ids=["aircon off", "mode not served", "zone off", "held"])
+def test_any_other_pause_restarts_a_rooms_watch(mode, aircon, zone, reason):
+    assert push_after_a_gap(mode, 2, aircon, zone, reason) == 60 + 2 + 75
+
+
+@MODES
+def test_one_rooms_sensor_gap_leaves_the_other_rooms_watch_alone(mode):
+    def rooms(minute):
+        first = room(mode, 2.0, 100, 1, now=minute * 60.0, **(NO_READING if 30 <= minute < 60 else {}))
+        return [first, room(mode, 2.0, 100, 2, now=minute * 60.0)]
+
+    out, _, _ = supervise_for(mode, rooms, minutes=100)
+    assert [minute for minute, _, _ in out] == [75]
+
+
+# A new target
+
+
+def steady_then(mode, change):
+    """Room 1 at its target with its damper at the lowest setting for 80
+    minutes. Then it is 2 °C under-served, its damper fully open."""
+    def rooms(minute):
+        now = minute * 60.0
+        if minute < 80:
+            before = {"target": room(mode, 2.0, LOW).temperature} if change == "target" else {}
+            return [room(mode, 2.0, LOW, now=now, **before)]
+        return [room(mode, 2.0, 100, now=now)]
+    return rooms
+
+
+@MODES
+@pytest.mark.parametrize("change, pushed", [("target", 80 + 75), ("damper", 80)])
+def test_a_new_target_restarts_the_rooms_watch_and_an_opening_damper_does_not(mode, change, pushed):
+    out, _, _ = supervise_for(mode, steady_then(mode, change), minutes=200)
+
+    assert out[0] == (pushed, easier(mode, -1), Reason.ROOM_SHORT)
+
+
+@MODES
+def test_a_new_target_in_one_room_leaves_the_other_rooms_watch_alone(mode):
+    def rooms(minute):
+        now = minute * 60.0
+        return [*stuck(mode)(minute), room(mode, 0.0, 50, 2, now=now, target=TARGET if minute < 40 else 21.9)]
+
+    out, _, _ = supervise_for(mode, rooms, minutes=100)
+    assert [minute for minute, _, _ in out] == [75]
 
 
 # Saved options

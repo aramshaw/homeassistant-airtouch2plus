@@ -16,6 +16,8 @@ A simple model with made-up numbers, not a physics engine. Each minute:
   of the open dampers.
 - A room's sensor reports every `report_every` minutes, and keeps its last
   report in between.
+- While the connection is `down`, no status arrives. A command sent in the
+  minute before it drops is lost with it.
 
 The real runner and logic drive it, through the fake client from
 test_room_control_runner.py, on a fake clock. Commands the runner sends are
@@ -87,6 +89,7 @@ class House:
         mode: AcMode = AcMode.COOL,
         response_delay: int = 45,  # minutes before the rooms feel a set-point move
         running: bool = False,
+        down: Callable[[int], bool] = lambda minute: False,  # the connection, by the minute
     ) -> None:
         self.rooms = {room.zone_id: room for room in rooms}
         self.setpoint = setpoint
@@ -94,6 +97,7 @@ class House:
         self.response_delay = response_delay
         self._setpoints = [setpoint]  # the set-point at each minute so far
         self.outside = outside
+        self.down = down
         self.return_offset = return_offset
         self.min_output = min_output
         self.max_output = max_output
@@ -119,6 +123,7 @@ class House:
             **({} if spill_zone is None else {"spill_zone": spill_zone}),
         )
         self.runner = RoomControlRunner(FakeHass(self.states), self.client, settings, clock=self.clock)
+        self.client.add_connection_callback(self.runner._on_connection)
         self.runner.set_enabled(True)
         self._seen = {"aircon": 0, **{zone_id: 0 for zone_id in self.groups}}
 
@@ -174,19 +179,22 @@ class House:
                 self.states.set(room.sensor, round(room.temperature, 1))
 
     def _apply_commands(self, record: Minute) -> None:
+        lost = self.down(self.minute + 1)
         calls = self.aircon.calls[self._seen["aircon"]:]
         self._seen["aircon"] = len(self.aircon.calls)
         for name, args in calls:
             assert name == "set_setpoint", f"room control sent the aircon {name}"
             record.setpoint_sent = args[0]
-            self.setpoint = int(round(args[0]))  # whole degrees, as the aircon reports
+            if not lost:
+                self.setpoint = int(round(args[0]))  # whole degrees, as the aircon reports
         for zone_id, group in self.groups.items():
             calls = group.calls[self._seen[zone_id]:]
             self._seen[zone_id] = len(group.calls)
             for name, args in calls:
                 assert name == "set_damp", f"room control sent zone {zone_id} {name}"
                 record.dampers_sent[zone_id] = args[0]
-                self.rooms[zone_id].damper = args[0]
+                if not lost:
+                    self.rooms[zone_id].damper = args[0]
 
     # Driving it
 
@@ -200,7 +208,11 @@ class House:
         self.minute += 1
         self._setpoints.append(self.setpoint)
         self.clock.now += 60
-        self._report_status()
+        down = self.down(self.minute)
+        if self.client.connected is down:
+            self.client.set_connected(not down)
+        if not down:
+            self._report_status()
         self._report_sensors()
         record = Minute(
             minute=self.minute,

@@ -25,6 +25,8 @@ becomes 16 °C), so both modes go through the same rules and the same checks.
     test_the_set_point_settles_with_one_hourly_sensor,
     test_with_every_sensor_hourly_no_reading_moves_the_set_point_twice, and one that stays silent for hours doesn't block moves:
     test_a_silent_sensor_does_not_block_moves
+a lost connection (PR #111) -> test_a_dropout_an_hour_for_a_day_does_not_stop_the_pushes,
+    test_a_start_lost_with_the_connection_still_happens
 "a stale sensor leaves its room out" -> test_a_room_whose_sensor_dies_is_left_out
 """
 import time
@@ -145,10 +147,10 @@ def test_the_rooms_feel_a_set_point_move_only_after_the_delay(mode):
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_the_set_point_settles(scenario, delay, before):
     """In the last 12 hours of a day the set-point doesn't move and no room
-    ends under-served. With an hour's delay, near the edge of what a 75 minute
-    wait allows, it may still go back and forth one step (a room between two
-    whole-degree set-points), never further. Heating makes exactly the
-    mirrored moves."""
+    ends under-served. In these scenarios it may still go back and forth one
+    step with an hour's delay (a room between two whole-degree set-points),
+    never further. Other houses can do that at shorter delays too. Heating
+    makes exactly the mirrored moves."""
     made = {}
     for mode in (AcMode.COOL, AcMode.HEAT):
         rooms, kwargs = SCENARIOS[scenario]
@@ -276,6 +278,29 @@ def test_an_aircon_that_idles_at_the_average_is_pushed(mode):
     assert all(reason is Reason.ROOM_SHORT for _, _, reason in pushed)
     assert all(later[0] - earlier[0] >= WAIT for earlier, later in zip(pushed, pushed[1:]))
     assert house.history[-1].setpoint == flip(mode, 24 - CONFIG.max_offset)
+
+
+@MODES
+def test_a_dropout_an_hour_for_a_day_does_not_stop_the_pushes(mode):
+    """The same house, with the connection down for 5 minutes every hour. A
+    push lost with the connection goes out again."""
+    house = run(mode, warm_rooms(), 24 * HOUR, return_offset=-3.0, down=lambda minute: minute % HOUR >= 55)
+
+    pushed = moves(house, mode)
+    assert list(dict.fromkeys(setpoint for _, setpoint, _ in pushed)) == [23, 22, 21]
+    assert pushed[-1][0] < 6 * HOUR
+    assert house.history[-1].setpoint == flip(mode, 24 - CONFIG.max_offset)
+
+
+@MODES
+def test_a_start_lost_with_the_connection_still_happens(mode):
+    """The aircon turns on at 20 and the connection drops within the minute."""
+    house = run(mode, warm_rooms(), 4 * HOUR, setpoint=20, down=lambda minute: 2 <= minute < 7)
+
+    assert [move[:2] for move in moves(house, mode)][:2] == [(1, 24), (7, 24)]
+    assert house.history[7].setpoint == flip(mode, 24)
+    for zone_id in sensed(house):
+        assert any(abs(off(house, r, zone_id)) <= CONFIG.deadband for r in house.history)
 
 
 @MODES

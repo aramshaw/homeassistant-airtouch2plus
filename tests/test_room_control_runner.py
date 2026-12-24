@@ -1623,6 +1623,57 @@ def test_a_start_that_leaves_the_set_point_is_not_a_move(tracker, mode):
     assert setpoints_sent(sys) == [flip(mode, 23)]
 
 
+@MODES
+def test_a_start_on_a_running_aircon_watches_the_rooms_afresh(tracker, mode):
+    """Room A has been 3 °C under-served for 80 minutes at the lowest damper
+    before the switch turns on, at the average already. The start opens the
+    damper, and that gets its 75 minutes to help."""
+    sys = make_system(mode=mode, set_point=22.0)
+    set_damper(sys, 1, _lowest(Config()))
+    sys.runner.start()
+    report_status(sys)
+    run(sys, 80 * 60, temperature=flip(mode, 25.0))
+
+    sys.runner.set_enabled(True)
+    echo(sys)
+    run(sys, WAIT - 60, temperature=flip(mode, 25.0))
+    assert (damper_sends(sys, 1), setpoints_sent(sys)) == ([100], [])
+
+    run(sys, 60, temperature=flip(mode, 25.0))
+    assert setpoints_sent(sys) == [flip(mode, 21)]
+
+
+@MODES
+@pytest.mark.parametrize("waits_for", ["a room", "a zone status"])
+def test_a_start_that_had_to_wait_after_the_aircon_turned_on_is_not_a_move(tracker, mode, waits_for):
+    sys = make_off(mode)
+    if waits_for == "a zone status":
+        sys.client.set_connected(False)
+        sys.client.set_connected(True)
+    report_aircon(sys, power=AcPower.ON)
+    run(sys, 300, temperature="unavailable" if waits_for == "a room" else flip(mode, 18.0))
+    assert sys.client.commands == []
+
+    report_status(sys)
+    over_served(sys, mode, 900)
+
+    assert setpoints_sent(sys) == [22, flip(mode, 23)]
+
+
+def test_an_aircon_that_turned_on_with_the_switch_off_was_already_running(tracker):
+    sys = make_system(power=AcPower.OFF, set_point=20.0)
+    sys.runner.start()
+    report_status(sys)
+    run(sys, 60, temperature=22.0)
+    report_aircon(sys, power=AcPower.ON)
+    run(sys, 600, temperature=22.0)
+
+    sys.runner.set_enabled(True)
+
+    assert setpoints_sent(sys) == [22]
+    assert sys.runner.last_move == sys.clock.now
+
+
 def test_a_start_that_leaves_the_set_point_keeps_the_wait_of_the_move_before(tracker):
     """Switched off and on again 10 minutes after a change by hand to the
     average: the rooms still feel the set-point before it."""
@@ -1661,6 +1712,131 @@ def test_easing_off_before_the_starts_echo_steps_from_the_set_point_sent(tracker
 
     assert damper_sends(sys, 1) == [100, _lowest(Config())]
     assert setpoints_sent(sys) == [22, 22, 23]
+
+
+@MODES
+def test_an_ignored_damper_raise_holds_easing_off_for_five_minutes_only(tracker, mode):
+    """35 is sent, but the controller ignores it and sends no zone status.
+    Room A is then over-served at 30, the lowest setting."""
+    sys = make_stuck(damper=30, temperature=22.5, mode=mode, set_point=22.0)
+    run(sys, 60, temperature=flip(mode, 22.5))
+    assert damper_sends(sys, 1) == [35]
+
+    run(sys, 240, temperature=flip(mode, 20.0))
+    assert setpoints_sent(sys) == []
+    run(sys, 60, temperature=flip(mode, 20.0))
+    assert setpoints_sent(sys) == [flip(mode, 23)]
+
+
+# A lost connection: the set-point wanted is kept, and sent again if need be
+
+
+def started_then_dropped(mode, sent_for=60):
+    """The aircon turns on at 20 (cooling) and the start sends the average,
+    22. The frame is lost, and the connection drops `sent_for` seconds after
+    the send, for 5 minutes."""
+    sys = make_off(mode, set_point=20)
+    report_aircon(sys, power=AcPower.ON)
+    run(sys, 60, temperature=22.0)
+    run(sys, sent_for - 60, temperature=22.0)
+    drop(sys)
+    return sys
+
+
+def drop(sys, seconds=300, temperature=22.0):
+    """The connection drops and comes back. No status has arrived since."""
+    before = setpoints_sent(sys)
+    sys.client.set_connected(False)
+    run(sys, seconds, temperature=temperature)
+    sys.client.set_connected(True)
+    run(sys, 60, temperature=temperature)
+    assert setpoints_sent(sys) == before
+
+
+@MODES
+@pytest.mark.parametrize("sent_for, tries", [(60, 1), (300, 3)], ids=["within a minute", "after giving up"])
+def test_a_start_lost_with_the_connection_is_sent_again(tracker, mode, sent_for, tries):
+    sys = started_then_dropped(mode, sent_for)
+
+    report_status(sys)  # still 20
+    run(sys, 60, temperature=22.0)
+
+    assert setpoints_sent(sys) == [22] * (tries + 1)
+    assert sys.runner.setpoint.reason.value == "started"
+    assert sys.runner.last_move is None  # the first easing-off move still needn't wait
+
+
+def test_a_drop_between_two_ticks_loses_nothing(tracker):
+    sys = make_off(set_point=20)
+    report_aircon(sys, power=AcPower.ON)
+    run(sys, 60, temperature=22.0)
+    sys.client.set_connected(False)
+    sys.client.set_connected(True)
+    run(sys, 60, temperature=22.0)
+    report_status(sys)
+    run(sys, 60, temperature=22.0)
+
+    assert setpoints_sent(sys) == [22, 22]
+
+
+@pytest.mark.parametrize("reported, by_hand", [(22, False), (25, True)])
+def test_a_set_point_that_changed_while_the_connection_was_down_is_not_sent_over(tracker, reported, by_hand):
+    sys = started_then_dropped(COOLING)
+
+    report_status(sys)
+    set_setpoint(sys, reported)
+    run(sys, 300, temperature=22.0)
+
+    assert setpoints_sent(sys) == [22]
+    assert (sys.runner.last_move is not None) is by_hand
+
+
+@pytest.mark.parametrize("off", ["switch", "aircon", "mode"])
+def test_turning_off_drops_the_set_point_a_lost_connection_kept(tracker, off):
+    sys = started_then_dropped(COOLING)
+    if off == "switch":
+        sys.runner.set_enabled(False)
+    report_status(sys)
+    if off != "switch":
+        report_aircon(sys, **({"power": AcPower.OFF} if off == "aircon" else {"mode": AcMode.FAN}))
+    run(sys, 60, temperature=22.0)
+    if off == "mode":
+        report_aircon(sys, mode=AcMode.COOL)
+    run(sys, 300, temperature=22.0)
+
+    assert setpoints_sent(sys) == [22]
+
+
+def test_a_set_point_given_up_long_before_the_drop_is_not_sent_again(tracker):
+    """The aircon refused it with the connection up."""
+    sys = make_stuck()
+    run(sys, WAIT)
+    run(sys, 1200)
+    assert setpoints_sent(sys) == [23] * 3
+    drop(sys, temperature=25.0)
+    report_status(sys)
+    run(sys, 300)
+
+    assert setpoints_sent(sys) == [23] * 3
+
+
+@MODES
+def test_the_move_after_one_sent_again_waits_from_when_it_went_out(tracker, mode):
+    """The aircon only got the move then, so the rooms feel it from then."""
+    sys = make_stuck(mode=mode)
+    temperature = flip(mode, 25.0)
+    run(sys, WAIT, temperature=temperature)
+    drop(sys, 600, temperature)
+    report_status(sys)
+    run(sys, 60, temperature=temperature)
+    assert setpoints_sent(sys) == [flip(mode, 23)] * 2
+    assert sys.runner.last_move == sys.clock.now
+
+    set_setpoint(sys, flip(mode, 23))
+    run(sys, WAIT - 60, temperature=temperature)
+    assert setpoints_sent(sys) == [flip(mode, 23)] * 2
+    run(sys, 60, temperature=temperature)
+    assert setpoints_sent(sys)[2:] == [flip(mode, 22)]
 
 
 # Moves
@@ -1837,8 +2013,10 @@ def test_a_target_change_moves_the_limits(tracker):
     assert (setpoints_sent(sys), sys.runner.setpoint.reason.value) == ([], "at_limit")
 
     sys.runner.update_settings(at_target(21.0))
-
     assert sys.runner.average == 21
+    run(sys, WAIT - 60)
+    assert setpoints_sent(sys) == []  # the new target restarts the room's watch
+    run(sys, 60)
     assert setpoints_sent(sys) == [18]
 
 
@@ -1866,11 +2044,14 @@ def _restored_with(switch, state, extra):
 def test_the_switch_saves_when_the_set_point_last_moved(tracker):
     sys = make_stuck()
     switch = switch_platform.RoomControlSwitch(sys.runner)
-    assert switch.extra_restore_state_data.as_dict() == {"moved": None, "spill": []}
+    assert switch.extra_restore_state_data.as_dict() == {"moved": None, "setpoints": [24], "spill": []}
 
-    run(sys, WAIT)
+    run(sys, WAIT)  # 23 sent, not echoed: the aircon may show either after a restart
+    assert switch.extra_restore_state_data.as_dict() == {"moved": START + WAIT, "setpoints": [24, 23], "spill": []}
 
-    assert switch.extra_restore_state_data.as_dict() == {"moved": START + WAIT, "spill": []}
+    set_setpoint(sys, 23)
+    run(sys, 60)
+    assert switch.extra_restore_state_data.as_dict() == {"moved": START + WAIT, "setpoints": [23], "spill": []}
 
 
 def restarted(saved, state="on", **kwargs):
@@ -1894,8 +2075,23 @@ def test_after_a_restart_the_wait_carries_on(tracker):
     assert setpoints_sent(sys) == [25]
 
 
+@pytest.mark.parametrize("reported, by_hand", [(24, False), (23, False), (22, True)])
+@pytest.mark.parametrize("moved", [None, START - WAIT])
+def test_a_set_point_changed_by_hand_during_a_restart_starts_the_wait(tracker, reported, by_hand, moved):
+    """24 was reported last, and 23 sent just before the restart: neither is
+    a change by hand."""
+    sys = restarted({"moved": moved, "setpoints": [24, 23], "spill": []}, set_point=float(reported))
+    assert sys.runner.last_move == (START if by_hand else moved)
+
+    run(sys, WAIT - 60, temperature=20.0)
+    assert (setpoints_sent(sys) == []) is by_hand
+    run(sys, 60, temperature=20.0)
+    assert setpoints_sent(sys)[0] == reported + 1
+
+
 @pytest.mark.parametrize("saved", [
     None, {}, {"moved": None}, {"moved": "1000"}, {"moved": True}, {"moved": float("nan")}, {"moved": START + 60},
+    {"setpoints": None}, {"setpoints": []}, {"setpoints": 23}, {"setpoints": ["23"]}, {"setpoints": [True]},
     {"baseline": 24, "setpoint": 23, "sent": None, "restore": 24, "spill": []},  # saved by an older version
 ])
 def test_missing_bad_or_old_saved_data_is_ignored(tracker, saved):
