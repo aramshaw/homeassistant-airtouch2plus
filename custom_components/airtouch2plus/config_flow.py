@@ -44,8 +44,6 @@ TUNING_RANGES: dict[str, tuple[float, float, float | str]] = {
     "airflow_floor": (0, 1000, 5),
     "stale_after": (60, 86400, 1),
     "short_threshold": (0.1, 5, 0.1),
-    "short_time": (0, 7200, 1),
-    "satisfied_time": (0, 7200, 1),
     "setpoint_step": (1, 5, 1),
     "max_offset": (0, 10, 1),
     CONF_MANUAL_HOLD: (0, 1440, 1),

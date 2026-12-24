@@ -1,551 +1,390 @@
-"""Issue #74: a simulated house proves the vents-first process end to end.
+"""The simulated house drives the real runner and logic end to end (#74, #110).
 
-The real runner and logic drive the made-up house in sim_house.py, a minute
-at a time on a fake clock. Rooms, gains and temperatures are made up. The
-assertions check the order of events, not exact temperatures.
+A minute at a time on a fake clock: see sim_house.py. Rooms, gains and
+temperatures are made up. Every scenario is written once, as a cooling day, and
+runs in both modes: heating mirrors every temperature about 22 °C (28 °C
+becomes 16 °C), so both modes go through the same rules and the same checks.
 
-AC1 "the real runner and logic drive the scenarios on a fake clock" -> closed loop (sim_house.House)
-AC2 "vents first, step limits, rooms reach target, trim-back, return to baseline, no hunting" -> closed loop
-AC3 "each scenario under 1 second, no randomness, no real time" -> closed loop (timed; the model has no randomness)
-AC4 "fails without set-point sends: the hot afternoon leaves rooms short" -> the hot-afternoon test
-AC5 "gate passes" -> the gate itself
-
-Comfort is checked within the band the move-back rule gives (#76), not within
-the deadband: the aircon's set-point moves in whole degrees, so when the right
-set-point falls between two, room control stays on the cooler one (cooling).
-Once settled, no room is more than the short threshold warmer than its target.
-Cooler than target, a room can go further: the set-point moves back only once
-every room is more than the short threshold cooler than its target. Most
-houses here have four zones, so the airflow floor stays out of the way. With
-only three zones open the floor holds one damper above the near-minimum
-setting: the three-zone houses cover that (#75).
-
-#75 "with only controlled zones open, the set-point moves back and the floor keeps the same zone" -> closed loop
-#76 AC1 "hot afternoon: once settled, the set-point stays on one value" -> closed loop (four and three zones)
-#76 AC2 "each room within a stated, documented band" -> closed loop (assert_comfortable_from; docs/room-control.md)
-#76 AC3 "vents first, step limits and return to baseline still hold" -> the shared assertions, every scenario
-
-#93 AC6 "two-zone night with the floor active: the set-point lifts, then the floor room's overcooling falls"
-    -> closed loop (test_a_two_zone_night_lifts_the_set_point_and_the_floor_room_warms_back)
-#93 "the same night with an uncontrolled spill zone: the floor opens it first, the lift still settles"
-    -> closed loop (test_a_two_zone_night_with_a_spill_zone_opens_it_first_and_lifts)
-#93 AC5 "switching off still restores the starting point after a lift" -> closed loop
-#93 "#76's hot afternoons still settle; #74's vents-first assertions still hold" -> the existing scenarios,
-    with assert_lift_rule added: every move past the baseline follows the lift rule
-#93 the evening with only controlled zones open now lifts past the baseline once it is back there
-    (test_with_only_controlled_zones_open_the_set_point_returns_to_baseline, changed)
-
-#100 "#76's and #74's hot afternoons settle as on master: no relaxed_return step" -> closed loop
-    (assert_no_relaxed_return in each; the evening ones before their load drops)
-#100 "a night with the load falling steps back towards the start" -> closed loop
-    (test_a_night_with_the_load_falling_steps_back_towards_the_start)
-#100 "the same night with the load flat: no relaxed_return step" -> closed loop
-    (test_a_night_with_the_load_flat_takes_no_relaxed_step)
-#100 every relaxed step follows the rule, trend included -> assert_relaxed_rule, every scenario
+#110's acceptance criteria:
+"the simulated house can heat" -> every test here, `mode` heating
+"a 30 to 60 minute delay before the rooms respond" -> `delay`, every scenario
+    + test_the_rooms_feel_a_set_point_move_only_after_the_delay
+"every room over-served, dampers at minimum, a zone without a sensor open: the set-point eases off"
+    -> test_rooms_over_served_beside_an_open_zone_without_a_sensor_ease_the_set_point_off
+"the aircon turns on: the first easing-off move goes at once, the next one waits 75 minutes"
+    -> test_after_turning_on_the_first_easing_off_move_goes_at_once
+"the switch turns on while the aircon runs: a start that changes the set-point counts as a move, else not"
+    -> test_a_start_on_a_running_aircon_counts_as_a_move_if_it_changes_the_set_point
+"a hot start and a cold start" -> test_a_start_brings_every_room_to_its_target
+"the aircon idles at the average target: the set-point climbs until the rooms warm or the limit"
+    -> test_an_aircon_that_idles_at_the_average_is_pushed
+"once settled, no repeating swing" -> test_the_set_point_settles
+"two zones on with the airflow floor holding one open" -> test_two_zones_with_the_floor_holding_one_open_ease_off
+"auto changing between cooling and heating is a start" -> test_auto_changing_sides_is_a_start
+"a sensor that reports once an hour" -> test_an_hourly_sensor_does_not_cause_repeated_moves,
+    test_the_set_point_settles_with_one_hourly_sensor,
+    test_with_every_sensor_hourly_no_reading_moves_the_set_point_twice, and one that stays silent for hours doesn't block moves:
+    test_a_silent_sensor_does_not_block_moves
+a lost connection (PR #111) -> test_a_dropout_an_hour_for_a_day_does_not_stop_the_pushes,
+    test_a_start_lost_with_the_connection_still_happens
+"a stale sensor leaves its room out" -> test_a_room_whose_sensor_dies_is_left_out
 """
 import time
 
 import pytest
+from airtouch2.protocol.at2plus.enums import AcMode
 from sim_house import House, Room
 
-from custom_components.airtouch2plus import room_control as rc
-from custom_components.airtouch2plus.room_control import Config
+from custom_components.airtouch2plus.room_control import Config, Reason
 
 CONFIG = Config()
 HOUR = 60
-NEAR_MINIMUM = 35  # the lowest damper setting (30) plus one step (5)
-BASELINE = 26
+LOWEST = 30
+WAIT = 75  # minutes between set-point moves
+MODES = pytest.mark.parametrize("mode", [AcMode.COOL, AcMode.HEAT], ids=["cooling", "heating"])
+DELAYS = pytest.mark.parametrize("delay", [30, 45, 60])
 
 
-def hot_rooms():
-    """The hot afternoon: set-point 26, targets 23-24, every room warm."""
-    return [
-        Room(1, "Room A", 23.0, 27.0),
-        Room(2, "Room B", 23.5, 27.0),
-        Room(3, "Room C", 24.0, 27.0),
-        Room(4, "Room D", 24.0, 27.0),
-    ]
+def flip(mode, temperature):
+    """A cooling scenario's temperature, or its mirror about 22 °C when heating."""
+    return temperature if mode is AcMode.COOL else 44 - temperature
 
 
-def three_alike_rooms():
-    """Three zones and nothing else open: at the lowest setting they add up
-    to 90, under the airflow floor (#75). The rooms are alike, so their
-    demands are near-ties that change from one minute to the next."""
-    return [
-        Room(1, "Room A", 23.5, 27.0),
-        Room(2, "Room B", 23.5, 27.0),
-        Room(3, "Room C", 23.5, 27.0),
-    ]
-
-
-def one_hot_room():
-    """Room A gains heat three times as fast; the others start near target."""
-    return [
-        Room(1, "Room A", 23.0, 26.0, leak=0.018),
-        Room(2, "Room B", 23.5, 23.8),
-        Room(3, "Room C", 24.0, 24.2),
-        Room(4, "Room D", 24.0, 24.2),
-    ]
-
-
-def run_house(rooms, minutes, **kwargs):
-    """Run a scenario; fails if it takes a second or more of real time."""
-    on_minute = kwargs.pop("on_minute", None)
+def run(mode, rooms, minutes, *, setpoint=24, outside=lambda minute: 36.0, return_offset=1.0, delay=45,
+        on_minute=None, **kwargs):
+    """Run a scenario given in cooling terms: the aircon turns on, or with
+    `running` it has been running at `setpoint`. Fails if it takes two seconds
+    or more of real time."""
+    for room in rooms:
+        room.temperature = flip(mode, room.temperature)
+        room.target = None if room.target is None else flip(mode, room.target)
     started = time.perf_counter()
-    setpoint = kwargs.pop("setpoint", BASELINE)
-    house = House(rooms, setpoint=setpoint, config=kwargs.pop("config", CONFIG), **kwargs)
+    house = House(
+        rooms, setpoint=flip(mode, setpoint), outside=lambda minute: flip(mode, outside(minute)),
+        return_offset=return_offset if mode is AcMode.COOL else -return_offset,
+        mode=mode, response_delay=delay, config=CONFIG, **kwargs)
     house.run(minutes, on_minute)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < 2.0
     return house
 
 
-def demand(house, record, zone_id):
-    """Cool mode: positive when the room is warmer than its target."""
-    return record.temperatures[zone_id] - house.rooms[zone_id].target
-
-
-def setpoint_moves(house):
-    return [r for r in house.history if r.setpoint_sent is not None]
+def off(house, record, zone_id):
+    """How far under-served the room was: positive when too warm (cooling) or
+    too cool (heating)."""
+    gap = record.temperatures[zone_id] - house.rooms[zone_id].target
+    return -gap if house.heating() else gap
 
 
 def sensed(house):
-    """The zones with a room sensor: the rooms room control controls."""
     return [z for z, room in house.rooms.items() if room.target is not None]
 
 
-# Shared assertions
+def moves(house, mode):
+    """Each set-point sent, in cooling terms: (minute, set-point, reason)."""
+    return [(r.minute, flip(mode, r.setpoint_sent), r.setpoint_reason)
+            for r in house.history if r.setpoint_sent is not None]
 
 
-def assert_vents_first(house):
-    """Every move down follows a room still short with its damper fully open."""
-    for record in setpoint_moves(house):
-        if record.setpoint_sent < record.setpoint:
-            assert any(
-                record.dampers[z] >= 100 and demand(house, record, z) > CONFIG.short_threshold
-                for z in sensed(house)
-            ), f"set-point moved down at minute {record.minute} with no short room fully open"
+def warm_rooms():
+    """Every room 3 to 5 °C under-served; the average target is 24 (23.6)."""
+    return [Room(1, "Room A", 23.0, 28.0), Room(2, "Room B", 23.5, 27.5),
+            Room(3, "Room C", 24.0, 27.0), Room(4, "Room D", 24.0, 28.0)]
 
 
-def assert_step_rules(house, baseline=BASELINE):
-    """One step each, at least the short time apart, never past the limit."""
-    moves = setpoint_moves(house)
-    previous = None
-    for record in moves:
-        assert abs(record.setpoint_sent - record.setpoint) == CONFIG.setpoint_step
-        assert abs(record.setpoint_sent - baseline) <= CONFIG.max_offset
-        if previous is not None:
-            assert (record.minute - previous.minute) * 60 >= CONFIG.short_time
-        previous = record
+def rooms_beside_an_open_zone():
+    """Three rooms at about their targets, and a hall with no sensor, open."""
+    return [Room(1, "Room A", 23.0, 23.5), Room(2, "Room B", 23.5, 23.5), Room(3, "Room C", 24.0, 23.5),
+            Room(4, "Hall", None, 24.5, leak=0.012)]
 
 
-def floor_need(record, zone_id):
-    """The damper the airflow floor needs from one zone, given the other
-    zones' dampers in the record, controlled or not (#75). Every zone in these houses is on."""
-    others = sum(damper for z, damper in record.dampers.items() if z != zone_id)
-    return -(-(CONFIG.airflow_floor - others) // CONFIG.step) * CONFIG.step
+def two_rooms():
+    """Two zones and nothing else open: at the lowest setting they add up to
+    60, so the airflow floor holds one open."""
+    return [Room(1, "Room A", 23.0, 24.0), Room(2, "Room B", 23.0, 24.0)]
 
 
-def relaxed_steps(house):
-    return [r for r in setpoint_moves(house) if r.setpoint_reason is rc.Reason.RELAXED_RETURN]
+# How the house stands before the start, in cooling terms: the aircon off, or
+# running at some set-point with the switch turned on. The average is 24, or
+# 23 for the two rooms.
+BEFORE = pytest.mark.parametrize("before", [
+    {}, {"setpoint": 20, "running": True}, {"setpoint": 24, "running": True}, {"setpoint": 28, "running": True},
+], ids=["off", "at 20", "at 24", "at 28"])
+
+# Return air reads warmer than the rooms in all but the last.
+SCENARIOS = {
+    "a hot start": (warm_rooms, {}),
+    "a hot start, return air 2 warmer": (warm_rooms, {"return_offset": 2.0}),
+    "beside an open zone": (rooms_beside_an_open_zone, {"return_offset": 2.0, "outside": lambda minute: 30.0}),
+    "two rooms on a mild night": (two_rooms, {"return_offset": 2.0, "outside": lambda minute: 26.0}),
+    "the load falling after five hours": (
+        warm_rooms, {"outside": lambda minute: 36.0 if minute < 5 * HOUR else 26.0}),
+    "an aircon that idles": (warm_rooms, {"return_offset": -2.0}),
+}
 
 
-def assert_no_relaxed_return(house, before=None):
-    """No relaxed move back (#100), or none before minute `before`."""
-    early = [r.minute for r in relaxed_steps(house) if before is None or r.minute < before]
-    assert early == [], f"relaxed_return steps at minutes {early}"
+@MODES
+def test_the_rooms_feel_a_set_point_move_only_after_the_delay(mode):
+    """The model itself: with room control off, a set-point move changes
+    nothing in the rooms until the delay is up."""
+    def house(moved):
+        rooms = [Room(1, "Room A", flip(mode, 23.0), flip(mode, 25.0))]
+        house = House(rooms, setpoint=flip(mode, 24), outside=lambda minute: flip(mode, 36.0),
+                      return_offset=0.0, mode=mode, response_delay=45, running=True)
+        house.runner.set_enabled(False)
+        house.run(120)
+        if moved:
+            house.set_setpoint_by_hand(flip(mode, 22))
+        house.run(90)
+        return [r.temperatures[1] for r in house.history[120:]]
+
+    still, moved = house(False), house(True)
+    assert moved[:45] == still[:45]
+    assert abs(moved[60] - still[60]) >= 0.5
 
 
-def assert_move_back_only_when_satisfied(house, baseline=BASELINE):
-    """A move back up towards the baseline needs every room more than the
-    short threshold cooler than its target (#76), its damper near the lowest
-    setting or no higher than the airflow floor needs it (#75), unless it is
-    the relaxed move back: see assert_relaxed_rule. A move up from the
-    baseline or past it is a lift: see assert_lift_rule."""
-    for record in setpoint_moves(house):
-        if record.setpoint < record.setpoint_sent <= baseline and record.setpoint_reason is not rc.Reason.RELAXED_RETURN:
-            assert all(
-                demand(house, record, z) < -CONFIG.short_threshold - 1e-9
-                and record.dampers[z] <= max(NEAR_MINIMUM, floor_need(record, z))
-                for z in sensed(house)
-            ), f"set-point moved back at minute {record.minute} with a room not satisfied"
-    assert_lift_rule(house, baseline)
-    assert_relaxed_rule(house, baseline)
+@BEFORE
+@DELAYS
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_the_set_point_settles(scenario, delay, before):
+    """In the last 12 hours of a day the set-point doesn't move and no room
+    ends under-served. In these scenarios it may still go back and forth one
+    step with an hour's delay (a room between two whole-degree set-points),
+    never further. Other houses can do that at shorter delays too. Heating
+    makes exactly the mirrored moves."""
+    made = {}
+    for mode in (AcMode.COOL, AcMode.HEAT):
+        rooms, kwargs = SCENARIOS[scenario]
+        house = run(mode, rooms(), 24 * HOUR, delay=delay, **kwargs, **before)
+        made[mode] = moves(house, mode)
+        late = house.history[12 * HOUR:]
+        setpoints = {r.setpoint for r in late}
+        assert max(setpoints) - min(setpoints) <= (0 if delay < 60 else 1), f"{mode}: {made[mode]}"
+        assert max(off(house, r, z) for r in late for z in sensed(house)) <= 1.5
+        if len(setpoints) == 1:
+            assert all(off(house, late[-1], z) <= CONFIG.short_threshold for z in sensed(house))
+    assert made[AcMode.COOL] == made[AcMode.HEAT]
 
 
-def assert_relaxed_rule(house, baseline=BASELINE):
-    """A relaxed move back (#100) is one step up towards the baseline, never
-    past it. Every room is no more than the deadband warmer than its target,
-    and a room at its lowest setting or one step above, more than the short
-    threshold cool, is at least the trend colder than twice the satisfied
-    time before, with no room the trend or more warmer."""
-    wait = int(2 * CONFIG.satisfied_time // 60)
-    for record in relaxed_steps(house):
-        assert record.setpoint < record.setpoint_sent <= baseline
-        before = house.history[record.minute - 1 - wait]  # history[i] is minute i + 1
-        drift = {z: demand(house, record, z) - demand(house, before, z) for z in sensed(house)}
-        assert all(demand(house, record, z) <= CONFIG.deadband + 1e-9 for z in sensed(house))
-        assert any(
-            demand(house, record, z) < -CONFIG.short_threshold and record.dampers[z] <= NEAR_MINIMUM
-            and drift[z] <= -rc.TREND + 1e-9
-            for z in sensed(house)
-        ), f"relaxed step at minute {record.minute} with no cold room getting colder"
-        assert all(d < rc.TREND - 1e-9 for d in drift.values()), (
-            f"relaxed step at minute {record.minute} with a room warming towards short")
+@MODES
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_the_set_point_settles_with_one_hourly_sensor(scenario, mode):
+    rooms, kwargs = SCENARIOS[scenario]
+    rooms = rooms()
+    rooms[0].report_every = HOUR
+    house = run(mode, rooms, 24 * HOUR, **kwargs)
+
+    late = [move for move in moves(house, mode) if move[0] > 12 * HOUR]
+    assert len(late) <= 1, f"a repeating swing: {late}"
 
 
-def assert_lift_rule(house, baseline=BASELINE):
-    """A move up from the baseline or past it (#93) needs every room at or
-    below its target with its damper at or below the headroom, and the zones
-    that are on adding up to less than one step over the airflow floor."""
-    for record in setpoint_moves(house):
-        if record.setpoint_sent > record.setpoint >= baseline:
-            assert all(
-                demand(house, record, z) <= 1e-9 and record.dampers[z] <= rc.HEADROOM
-                for z in sensed(house)
-            ), f"set-point lifted at minute {record.minute} with a room warm or without headroom"
-            assert sum(record.dampers.values()) < CONFIG.airflow_floor + CONFIG.step, (
-                f"set-point lifted at minute {record.minute} with the floor adding no opening")
+@MODES
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_with_every_sensor_hourly_no_reading_moves_the_set_point_twice(scenario, mode):
+    """An hour between readings on top of the rooms' own delay is more than
+    the wait, so the set-point need not settle here: see the guide. It is
+    still never moved twice on one reading."""
+    rooms, kwargs = SCENARIOS[scenario]
+    rooms = rooms()
+    for room in rooms:
+        room.report_every = HOUR
+    house = run(mode, rooms, 24 * HOUR, **kwargs)
+
+    minutes = [minute for minute, _, reason in moves(house, mode) if reason is not Reason.STARTED]
+    assert minutes
+    assert all(later - earlier >= WAIT for earlier, later in zip(minutes, minutes[1:]))
 
 
-def assert_no_hunting(house, setpoints_per_hour=3, dampers_per_hour=6):
-    """In any hour: at most `setpoints_per_hour` set-point commands, and no
-    zone more damper commands than the minimum time between changes allows.
-    Over the whole run, at most `dampers_per_hour` per zone on average: half
-    what the minimum time allows. No damper below 5%."""
-    hours = house.minute / HOUR
-    rate_limit = 3600 / CONFIG.min_interval
-    for start in range(0, house.minute, HOUR):
-        hour = house.history[start:start + HOUR]
-        assert sum(r.setpoint_sent is not None for r in hour) <= setpoints_per_hour, f"hour {start // HOUR}"
-        for zone_id in house.rooms:
-            assert sum(zone_id in r.dampers_sent for r in hour) <= rate_limit, f"zone {zone_id}"
-    for zone_id in house.rooms:
-        sent = sum(zone_id in r.dampers_sent for r in house.history)
-        assert sent <= dampers_per_hour * hours, f"zone {zone_id}: {sent} damper commands"
+@MODES
+@DELAYS
+def test_a_start_brings_every_room_to_its_target(mode, delay):
+    """Dampers open fully, the set-point goes to the average target, and it
+    doesn't run to its limit while the rooms are still improving."""
+    house = run(mode, warm_rooms(), 4 * HOUR, setpoint=26, delay=delay)
+
+    first = house.history[0]
+    assert (first.setpoint_reason, flip(mode, first.setpoint_sent)) == (Reason.STARTED, 24)
+    assert house.history[1].dampers == {1: 100, 2: 100, 3: 100, 4: 100}
+    assert min(setpoint for _, setpoint, _ in moves(house, mode)) > 24 - CONFIG.max_offset
+    for zone_id in sensed(house):
+        assert any(abs(off(house, r, zone_id)) <= CONFIG.deadband for r in house.history)
+
+
+@MODES
+def test_rooms_over_served_beside_an_open_zone_without_a_sensor_ease_the_set_point_off(mode):
+    """The failure #110 was filed for: every room over-served at the lowest
+    damper, the hall open with no sensor, and the set-point where it began."""
+    house = beside_an_open_zone(mode)
+
+    minute, setpoint, reason = moves(house, mode)[0]
+    record = house.history[minute - 1]
+    assert (setpoint, reason) == (25, Reason.EASING_OFF)
+    assert eased_off_due(house, record)
+    assert all(4 not in r.dampers_sent for r in house.history), "the zone without a sensor was adjusted"
+
+
+def beside_an_open_zone(mode, **kwargs):
+    return run(mode, rooms_beside_an_open_zone(), 6 * HOUR, return_offset=3.0, outside=lambda minute: 30.0, **kwargs)
+
+
+def eased_off_due(house, record):
+    """Every controlled room over-served with its damper at the lowest setting."""
+    return all(off(house, record, z) < -CONFIG.short_threshold and record.dampers[z] == LOWEST for z in sensed(house))
+
+
+@MODES
+def test_after_turning_on_the_first_easing_off_move_goes_at_once(mode):
+    """At the first minute its conditions hold, though the start itself moved
+    the set-point (from 26) less than 75 minutes before. The next one waits."""
+    house = beside_an_open_zone(mode, setpoint=26)
+
+    start, first, second = moves(house, mode)[:3]
+    assert start == (1, 24, Reason.STARTED)
+    assert first[0] == next(r.minute for r in house.history if eased_off_due(house, r))
+    assert first[0] < WAIT and first[1:] == (25, Reason.EASING_OFF)
+    assert second[0] - first[0] >= WAIT
+    assert any(eased_off_due(house, r) for r in house.history[first[0]:second[0] - 1]), "nothing had to wait"
+
+
+@MODES
+@pytest.mark.parametrize("before, waits", [(20, True), (24, False)], ids=["changes it", "leaves it"])
+def test_a_start_on_a_running_aircon_counts_as_a_move_if_it_changes_the_set_point(mode, before, waits):
+    house = beside_an_open_zone(mode, setpoint=before, running=True)
+
+    due = next(r.minute for r in house.history if eased_off_due(house, r))
+    first = next(minute for minute, _, reason in moves(house, mode) if reason is Reason.EASING_OFF)
+    assert due < 1 + WAIT
+    assert first >= 1 + WAIT if waits else first == due
+
+
+@MODES
+def test_two_zones_with_the_floor_holding_one_open_ease_off(mode):
+    house = run(mode, two_rooms(), 3 * HOUR, setpoint=23, return_offset=2.0, outside=lambda minute: 26.0)
+
+    minute, setpoint, reason = moves(house, mode)[0]
+    dampers = house.history[minute - 1].dampers
+    assert (setpoint, reason) == (24, Reason.EASING_OFF)
+    assert sum(dampers.values()) == CONFIG.airflow_floor and max(dampers.values()) > LOWEST
+
+
+@MODES
+def test_an_aircon_that_idles_at_the_average_is_pushed(mode):
+    """Return air on the right side of the average target while every room is
+    on the wrong side: the aircon idles until the set-point is pushed, a step
+    at a time, to the limit at most."""
+    house = run(mode, warm_rooms(), 6 * HOUR, setpoint=24, return_offset=-3.0)
+
+    pushed = moves(house, mode)
+    assert [setpoint for _, setpoint, _ in pushed] == [23, 22, 21]
+    assert all(reason is Reason.ROOM_SHORT for _, _, reason in pushed)
+    assert all(later[0] - earlier[0] >= WAIT for earlier, later in zip(pushed, pushed[1:]))
+    assert house.history[-1].setpoint == flip(mode, 24 - CONFIG.max_offset)
+
+
+@MODES
+def test_a_dropout_an_hour_for_a_day_does_not_stop_the_pushes(mode):
+    """The same house, with the connection down for 5 minutes every hour. A
+    push lost with the connection goes out again."""
+    house = run(mode, warm_rooms(), 24 * HOUR, return_offset=-3.0, down=lambda minute: minute % HOUR >= 55)
+
+    pushed = moves(house, mode)
+    assert list(dict.fromkeys(setpoint for _, setpoint, _ in pushed)) == [23, 22, 21]
+    assert pushed[-1][0] < 6 * HOUR
+    assert house.history[-1].setpoint == flip(mode, 24 - CONFIG.max_offset)
+
+
+@MODES
+def test_a_start_lost_with_the_connection_still_happens(mode):
+    """The aircon turns on at 20 and the connection drops within the minute."""
+    house = run(mode, warm_rooms(), 4 * HOUR, setpoint=20, down=lambda minute: 2 <= minute < 7)
+
+    assert [move[:2] for move in moves(house, mode)][:2] == [(1, 24), (7, 24)]
+    assert house.history[7].setpoint == flip(mode, 24)
+    for zone_id in sensed(house):
+        assert any(abs(off(house, r, zone_id)) <= CONFIG.deadband for r in house.history)
+
+
+@MODES
+def test_a_silent_sensor_does_not_block_moves(mode):
+    """The same house with sensors that only report every five hours, as ones
+    that report on change do in a steady room."""
+    rooms = warm_rooms()
+    for room in rooms:
+        room.report_every = 5 * HOUR
+    house = run(mode, rooms, 5 * HOUR, return_offset=-3.0)
+
+    assert [setpoint for _, setpoint, _ in moves(house, mode)] == [23, 22, 21]
+
+
+def test_auto_changing_sides_is_a_start():
+    def change(house):
+        if house.minute == 3 * HOUR:
+            house.change_mode(AcMode.AUTO_HEAT)
+
+    house = House([Room(1, "Room A", 22.0, 26.0), Room(2, "Room B", 23.0, 26.0)], setpoint=25,
+                  outside=lambda minute: 34.0 if minute < 3 * HOUR else 8.0, mode=AcMode.AUTO_COOL)
+    house.run(4 * HOUR, change)
+
+    starts = [(r.minute, r.setpoint_reason, r.setpoint_sent) for r in house.history
+              if r.setpoint_reason is Reason.STARTED]
+    # The average is 22.5: up to 23 when cooling, down to 22 when heating.
+    assert starts == [(1, Reason.STARTED, 23), (3 * HOUR + 1, Reason.STARTED, 22)]
+    assert house.history[3 * HOUR + 1].dampers == {1: 100, 2: 100}
+
+
+@MODES
+def test_an_hourly_sensor_does_not_cause_repeated_moves(mode):
+    """The room improves the whole time, but its sensor repeats each reading
+    for an hour: that isn't a room that has stopped improving."""
+    rooms = [Room(1, "Room A", 23.0, 28.0, report_every=60), Room(2, "Room B", 24.0, 25.0)]
+    house = run(mode, rooms, 4 * HOUR, setpoint=24, max_output=0.2, outside=lambda minute: 30.0)
+
+    pushes = [move for move in moves(house, mode) if move[2] is Reason.ROOM_SHORT]
+    assert pushes == [], "the set-point was pushed while the room was improving"
+
+
+@MODES
+def test_a_room_whose_sensor_dies_is_left_out(mode):
+    rooms = warm_rooms()
+    rooms[0].sensor_dies = HOUR
+    house = run(mode, rooms, 4 * HOUR)
+
+    assert all(1 not in r.dampers_sent for r in house.history[HOUR:])
+    assert any(set(r.dampers_sent) & {2, 3, 4} for r in house.history[HOUR:])
+
+
+@MODES
+def test_room_control_sends_nothing_but_dampers_and_the_set_point(mode):
+    """sim_house fails a run on any other command."""
+    house = run(mode, warm_rooms(), 6 * HOUR)
+
+    assert {name for name, _ in house.client.commands} <= {"set_damp", "set_setpoint"}
     for record in house.history:
         assert all(damper >= 5 for damper in record.dampers_sent.values())
-
-
-def assert_comfortable_from(house, minute, cooler=1.0):
-    """From `minute` on, no room more than the short threshold warmer than its
-    target (#76), and none more than `cooler` °C cooler (None: no limit)."""
-    for record in house.history[minute:]:
-        for zone_id in sensed(house):
-            off = demand(house, record, zone_id)
-            assert off <= CONFIG.short_threshold and (cooler is None or off >= -cooler), (
-                f"zone {zone_id} at minute {record.minute}: {record.temperatures[zone_id]} °C")
-
-
-def assert_settled_from(house, minute):
-    """No set-point move from `minute` on (#76)."""
-    late = [r.minute for r in setpoint_moves(house) if r.minute >= minute]
-    assert late == [], f"the set-point moved at minutes {late}"
-
-
-def assert_each_room_reaches_target_by(house, minute):
-    for zone_id in house.rooms:
-        assert any(abs(demand(house, r, zone_id)) <= CONFIG.deadband for r in house.history[:minute]), (
-            f"zone {zone_id} never within the deadband of its target")
-
-
-def assert_trimmed_back(house, zone_id):
-    """The zone opened fully, went below its target, and its damper came down."""
-    history = house.history
-    full = next(i for i, r in enumerate(history) if r.dampers[zone_id] >= 100)
-    cold = next(i for i, r in enumerate(history[full:], full) if demand(house, r, zone_id) < -CONFIG.deadband)
-    assert any(r.dampers.get(zone_id, 100) < 100 for r in history[cold:])
-
-
-# Scenarios
-
-
-def test_hot_afternoon_brings_every_room_to_target_vents_first():
-    """Fails without set-point sends: the aircon's own reading is satisfied
-    at 26 while every room is short, and the dampers have nothing to share."""
-    house = run_house(hot_rooms(), 8 * HOUR)
-
-    assert_each_room_reaches_target_by(house, 2 * HOUR)
-    assert_comfortable_from(house, 2 * HOUR)
-    assert setpoint_moves(house), "the set-point never moved"
-    assert_settled_from(house, 2 * HOUR)
-    assert_no_relaxed_return(house)
-    assert_vents_first(house)
-    assert_step_rules(house)
-    assert_move_back_only_when_satisfied(house)
-    assert_no_hunting(house)
-    for zone_id in house.rooms:
-        assert_trimmed_back(house, zone_id)
-
-
-def test_hot_afternoon_with_only_three_zones_open_settles_too():
-    """#76, with #75's airflow floor in play: three zones and nothing else
-    open, so the floor holds one damper up and its room runs cooler than the
-    others. Before #76 the set-point moved between two degrees every few hours."""
-    house = run_house(three_alike_rooms(), 8 * HOUR)
-
-    assert_each_room_reaches_target_by(house, 2 * HOUR)
-    assert_comfortable_from(house, 2 * HOUR, cooler=2.0)  # the floor's room runs about 1.5 °C cool
-    assert setpoint_moves(house), "the set-point never moved"
-    assert_settled_from(house, 2 * HOUR)
-    assert_no_relaxed_return(house)
-    assert_vents_first(house)
-    assert_step_rules(house)
-    assert_move_back_only_when_satisfied(house)
-    assert_no_hunting(house)
-
-
-def test_one_hot_room_opens_first_and_the_others_trim_back():
-    house = run_house(one_hot_room(), 8 * HOUR)
-
-    first_move = setpoint_moves(house)[0]
-    assert first_move.dampers[1] >= 100
-    # The hot room reaches its target. The set-point it needs cools the
-    # others past theirs, the comfortable way: they close down instead.
-    assert any(abs(demand(house, r, 1)) <= CONFIG.deadband for r in house.history[:3 * HOUR])
-    for record in house.history[3 * HOUR:]:
-        assert abs(demand(house, record, 1)) <= 1.0
-        assert all(demand(house, record, z) <= CONFIG.short_threshold for z in (2, 3, 4))
-    assert all(house.history[-1].dampers[z] < 100 for z in (2, 3, 4))
-    assert_no_relaxed_return(house)
-    assert_vents_first(house)
-    assert_step_rules(house)
-    assert_move_back_only_when_satisfied(house)
-    assert_no_hunting(house)
-
-
-def test_when_the_load_drops_the_set_point_returns_to_baseline():
-    """Hot until hour 4, then the evening cools the house from outside."""
-    house = run_house(hot_rooms(), 10 * HOUR, outside=lambda minute: 36.0 if minute < 4 * HOUR else 20.0)
-
-    assert min(r.setpoint for r in house.history) < BASELINE
-    assert house.history[-1].setpoint == BASELINE
-    assert_no_relaxed_return(house, before=4 * HOUR)
-    assert_vents_first(house)
-    assert_step_rules(house)
-    assert_move_back_only_when_satisfied(house)
-    assert_no_hunting(house)
-
-
-def test_with_only_controlled_zones_open_the_set_point_returns_to_baseline():
-    """#75: three zones and nothing else open. Once the load drops, the rooms
-    are satisfied with every damper at the lowest setting but one, which the
-    airflow floor holds up. The set-point still returns to the baseline, and
-    the floor keeps holding up the same zone instead of swapping zones.
-
-    #93: back at the baseline, every room is below its target and the floor
-    is still adding opening, so the set-point lifts past it, no further than
-    the furthest-move limit."""
-    evening = 4 * HOUR
-    house = run_house(three_alike_rooms(), 10 * HOUR, outside=lambda minute: 36.0 if minute < evening else 20.0)
-
-    lowest = min(range(len(house.history)), key=lambda i: house.history[i].setpoint)
-    assert house.history[lowest].setpoint < BASELINE
-    assert any(r.setpoint == BASELINE for r in house.history[lowest:]), "never back at the baseline"
-    assert house.history[-1].setpoint == BASELINE + CONFIG.max_offset
-    assert_no_relaxed_return(house, before=evening)
-    assert_vents_first(house)
-    assert_step_rules(house)
-    assert_move_back_only_when_satisfied(house)
-    assert_no_hunting(house)
-
-    # The evening: whenever every zone is at the lowest setting but one, the
-    # floor holds up that one, and it is always the same zone.
-    lowest = NEAR_MINIMUM - CONFIG.step
-    held = []
-    for record in house.history[evening:]:
-        raised = [z for z, damper in record.dampers.items() if damper > lowest]
-        if len(raised) == 1:
-            held.append(raised[0])
-    assert held, "the floor never held a zone up"
-    assert len(set(held)) == 1, f"the floor moved between zones {sorted(set(held))}"
-    for zone_id in house.rooms:
-        late = sum(zone_id in r.dampers_sent for r in house.history[-4 * HOUR:])
-        assert late <= 2, f"zone {zone_id}: {late} damper commands in the last four hours"
 
 
 def test_a_damper_changed_by_hand_is_held_for_the_hold_time():
     def console(house):
         if house.minute == 2 * HOUR:
-            house.set_damper_by_hand(2, 60)
+            house.set_damper_by_hand(2, 100)
 
-    house = run_house(hot_rooms(), 5 * HOUR, on_minute=console)
+    house = run(AcMode.COOL, warm_rooms(), 5 * HOUR, on_minute=console)
 
     changed = 2 * HOUR + 1  # the first status showing it
-    held = house.history[changed:changed + HOUR - 1]
-    assert all(2 not in r.dampers_sent for r in held)
+    assert all(2 not in r.dampers_sent for r in house.history[changed:changed + HOUR - 1])
     assert any(2 in r.dampers_sent for r in house.history[changed + HOUR:])
-    assert_no_hunting(house)
 
 
-def test_a_set_point_changed_by_hand_is_held_and_becomes_the_baseline():
-    """Raised by hand to 27 on a hot afternoon: the rooms warm up and a move
-    down falls due within the hour, but the hold keeps room control off the
-    set-point until the hour is up."""
+@MODES
+def test_a_set_point_changed_by_hand_is_carried_on_from_after_the_wait(mode):
+    """Set 3 °C the easy way by hand: the rooms fall behind, and the next move
+    is one step back from the hand-set value, after the wait."""
     def console(house):
-        if house.minute == 2 * HOUR:
-            house.set_setpoint_by_hand(27)
+        if house.minute == 6 * HOUR:
+            house.set_setpoint_by_hand(flip(mode, 26))
 
-    house = run_house(hot_rooms(), 6 * HOUR, on_minute=console)
+    house = run(mode, warm_rooms(), 10 * HOUR, on_minute=console, delay=30)
 
-    changed = 2 * HOUR + 1
-    held = house.history[changed:changed + HOUR - 1]
-    assert house.runner.baseline == 27
-    assert any(r.dampers[z] >= 100 and demand(house, r, z) > CONFIG.short_threshold
-               for r in held[-HOUR // 2:] for z in house.rooms), "no move fell due during the hold"
-    assert all(r.setpoint_sent is None for r in held)
-    later = [r for r in setpoint_moves(house) if r.minute > changed]
-    assert later, "room control never moved the set-point after the hold"
-    assert all(abs(r.setpoint_sent - 27) <= CONFIG.max_offset for r in later)
-    assert_no_hunting(house)
-
-
-def test_dampers_only_at_the_set_point_limit_leaves_the_rooms_short():
-    """With no room to move the set-point, the dampers open fully and the
-    rooms stay short: the run ends rather than waiting for a target."""
-    from dataclasses import replace
-
-    house = run_house(hot_rooms(), 4 * HOUR, config=replace(CONFIG, max_offset=0))
-
-    last = house.history[-1]
-    assert setpoint_moves(house) == []
-    assert all(last.dampers[z] == 100 for z in house.rooms)
-    assert any(demand(house, last, z) > CONFIG.short_threshold for z in house.rooms)
-
-
-@pytest.mark.parametrize("scenario", [hot_rooms, one_hot_room])
-def test_room_control_sends_nothing_but_dampers_and_the_set_point(scenario):
-    """sim_house fails a run on any other command (a zone's or the aircon's
-    power, mode or fan speed)."""
-    house = run_house(scenario(), 6 * HOUR)
-
-    commands = {name for name, _ in house.client.commands}
-    assert commands <= {"set_damp", "set_setpoint"}
-
-
-# #93: a mild night with two zones open. The rooms run cooler than the
-# set-point (return air reads 2 °C warmer than them), so at the starting point
-# both are below target, their dampers close, and the airflow floor holds one
-# open: that room gets most of the air and runs about 1 °C cool.
-
-NIGHT_BASELINE = 24
-
-
-def night_rooms(spill_room=False):
-    rooms = [Room(1, "Room A", 23.0, 23.0), Room(2, "Room B", 23.0, 23.0)]
-    if spill_room:
-        rooms.append(Room(3, "Room C", None, 23.0, damper=30))  # no room sensor
-    return rooms
-
-
-def run_night(rooms, minutes=8 * HOUR, **kwargs):
-    return run_house(rooms, minutes, setpoint=NIGHT_BASELINE, outside=lambda minute: 26.0,
-                     return_offset=2.0, **kwargs)
-
-
-def lifts(house):
-    return [r for r in setpoint_moves(house) if r.setpoint_sent > r.setpoint >= NIGHT_BASELINE]
-
-
-def assert_lifts_then_settles(house):
-    """The set-point lifts past the starting point, the rooms the floor
-    overcooled warm back to within the short threshold of their targets, and
-    the set-point settles."""
-    first = lifts(house)
-    assert first, "the set-point never lifted"
-    before = house.history[first[0].minute - 1]
-    assert min(demand(house, before, z) for z in (1, 2)) <= -0.9, "no room was overcooled before the lift"
-    assert_comfortable_from(house, 4 * HOUR, cooler=CONFIG.short_threshold)
-    assert house.history[-1].setpoint > NIGHT_BASELINE
-    assert_settled_from(house, 4 * HOUR)
-    assert_vents_first(house)
-    assert_step_rules(house, baseline=NIGHT_BASELINE)
-    assert_move_back_only_when_satisfied(house, baseline=NIGHT_BASELINE)
-    assert_no_hunting(house)
-
-
-def test_a_two_zone_night_lifts_the_set_point_and_the_floor_room_warms_back():
-    house = run_night(night_rooms())
-
-    assert lifts(house), "the set-point never lifted"
-    first = lifts(house)[0]
-    held = max((1, 2), key=lambda z: first.dampers[z])
-    assert first.dampers[held] > NEAR_MINIMUM, "the floor held no zone open"
-    assert_lifts_then_settles(house)
-
-
-def test_a_two_zone_night_with_a_spill_zone_opens_it_first_and_lifts():
-    """Room C has no room sensor and is the spill zone: the floor opens it,
-    not a room, and gives it back its own damper once the rooms open up."""
-    house = run_night(night_rooms(spill_room=True), spill_zone=3)
-
-    after = [{**r.dampers, **r.dampers_sent} for r in house.history]  # once the tick's sends land
-    opened = [d for d in after if d[3] > 30]
-    assert opened, "the floor never opened the spill zone"
-    assert all(d[1] <= 30 and d[2] <= 30 for d in opened), "the floor opened a room with the spill zone open"
-    assert house.history[-1].dampers[3] == 30
-    assert_lifts_then_settles(house)
-
-
-def test_switching_off_after_a_lift_restores_the_starting_point():
-    house = run_night(night_rooms(), minutes=0)
-    while not lifts(house):
-        assert house.minute < 4 * HOUR, "the set-point never lifted"
-        house.step()
-
-    house.runner.set_enabled(False)
-    house.step()
-
-    assert house.history[-1].setpoint_sent == NIGHT_BASELINE
-
-
-# #100: a night two degrees below the starting point, after a room went short
-# in the evening. Room A sits at its target with its damper part open; Rooms B
-# and C run cold at the lowest setting; the hall has no room sensor. The
-# aircon runs gently (a smaller output than the hot afternoons) and its return
-# air reads 3 °C warmer than the rooms. These temperatures are where the house
-# settles at 22 with 26 °C outside, so with the load flat nothing drifts.
-
-COLD_NIGHT_START = 24
-
-
-def cold_night(outside, minutes=10 * HOUR):
-    rooms = [
-        Room(1, "Room A", 22.0, 22.1, leak=0.008, damper=50),
-        Room(2, "Room B", 22.0, 21.3, leak=0.004, damper=30),
-        Room(3, "Room C", 22.0, 19.7, leak=0.003, damper=30),
-        Room(4, "Hall", None, 20.8, leak=0.006, damper=50),
-    ]
-    started = time.perf_counter()
-    house = House(rooms, setpoint=COLD_NIGHT_START - 2, outside=outside, return_offset=3.0,
-                  min_output=0.02, max_output=0.1)
-    house.runner.baseline = COLD_NIGHT_START  # kept from before the evening's moves, as across a restart
-    house.run(minutes)
-    assert time.perf_counter() - started < 1.0
-    return house
-
-
-def test_a_night_with_the_load_falling_steps_back_towards_the_start():
-    """Outside falls half a degree an hour: the cold rooms get colder while
-    Room A, within the short threshold of its target, keeps #76's move back
-    from firing. The relaxed move back steps the set-point up."""
-    house = cold_night(lambda minute: 26.0 - 0.5 * minute / HOUR)
-
-    steps = relaxed_steps(house)
-    assert steps, "no relaxed_return step"
-    first = steps[0]
-    assert (first.setpoint, first.setpoint_sent) == (COLD_NIGHT_START - 2, COLD_NIGHT_START - 1)
-    assert demand(house, first, 1) >= -CONFIG.short_threshold, "#76's move back alone could have fired"
-    assert all(r.setpoint_sent > r.setpoint for r in setpoint_moves(house)), "the set-point moved down"
-    assert house.history[-1].setpoint > COLD_NIGHT_START - 2
-    assert_step_rules(house, baseline=COLD_NIGHT_START)
-    assert_move_back_only_when_satisfied(house, baseline=COLD_NIGHT_START)
-    assert_no_hunting(house)
-
-
-def test_a_night_with_the_load_flat_takes_no_relaxed_step():
-    """The same night with 26 °C outside all night: Room A at its target and
-    two rooms cold, as on a settled hot afternoon, but nothing getting colder."""
-    house = cold_night(lambda minute: 26.0)
-
-    assert_no_relaxed_return(house)
-    assert setpoint_moves(house) == []
+    changed = 6 * HOUR + 1
+    minute, setpoint, reason = next(move for move in moves(house, mode) if move[0] >= changed)
+    assert minute >= changed + WAIT
+    assert (setpoint, reason) == (25, Reason.ROOM_SHORT)

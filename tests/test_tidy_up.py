@@ -176,7 +176,7 @@ def test_the_integral_cannot_pass_the_lowest_setting_in_the_tick_that_saturates(
 
 
 def test_a_zone_minimum_off_the_grid_does_not_wind_the_integral_down_while_pinned():
-    config = Config(zone_min=32)  # outputs clamp to 35
+    config = Config(zone_min=32, kp_cool=10.0, ki_cool=0.02)  # outputs clamp to 35
     # Cold room, 5 degrees under target: the output is pinned at 35. The
     # integral should stop falling once integral - 50 reaches 35. Checking
     # against 32 let it fall to 82.
@@ -194,7 +194,7 @@ def test_a_step_that_is_not_saturated_still_stops_at_the_lowest_setting():
 
 
 def test_the_output_leaves_the_limit_as_soon_as_the_room_turns_round():
-    config = Config(zone_min=32)
+    config = Config(zone_min=32, kp_cool=10.0, ki_cool=0.02)
     _, state = run_ticks(config, damper=100, temperature=17.0, ticks=60, dt=10.0)
     # Now 1.5 degrees over target: more air is wanted, from a wound-down integral.
     zone = Zone(1, True, 35, 23.5, 5000.0, 22.0)

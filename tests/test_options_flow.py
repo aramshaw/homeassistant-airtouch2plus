@@ -419,23 +419,28 @@ def test_no_saved_spill_zone_means_none():
 # Issue #25: more responsive supervisor defaults; a saved value is kept as it is
 
 
-def test_the_supervisor_defaults_are_half_a_degree_for_ten_minutes():
+def test_the_supervisor_defaults():
     config = Config()
 
-    assert (config.short_threshold, config.short_time) == (0.5, 600.0)
-    assert (config.setpoint_step, config.max_offset) == (1, 3)
+    assert (config.short_threshold, config.setpoint_step, config.max_offset) == (0.5, 1, 3)
 
 
 def test_saved_supervisor_values_are_kept_even_at_the_old_defaults():
     """Locks in existing behaviour: unlike stale_after (#68), no stored value
     is read as the new default."""
-    config = config_from_options({"short_threshold": 1.0, "short_time": 1200.0}).config
+    assert config_from_options({"short_threshold": 1.0}).config.short_threshold == 1.0
 
-    assert (config.short_threshold, config.short_time) == (1.0, 1200.0)
+
+# Issue #110: the wait before a set-point move is fixed, and so are the rules
+# that had their own wait
+
+
+def test_the_tuning_page_no_longer_has_the_old_waits():
+    assert not {"short_time", "satisfied_time"} & set(config_flow.TUNING_RANGES)
 
 
 def test_the_options_screen_accepts_the_new_supervisor_defaults():
-    for key, value in (("short_threshold", 0.5), ("short_time", 600)):
+    for key, value in (("short_threshold", 0.5), ("kp_cool", 15.0), ("ki_cool", 0.05)):
         low, high, _ = config_flow.TUNING_RANGES[key]
         assert low <= value <= high
 

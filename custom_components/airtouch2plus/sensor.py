@@ -255,7 +255,7 @@ class RoomControlSuggestedSetpoint(_RoomControlSensor):
         return {
             "reason": advice.reason.value,
             "change_suggested": advice.change,
-            "baseline": self._runner.baseline,
+            "average_target": self._runner.average,
         }
 
 

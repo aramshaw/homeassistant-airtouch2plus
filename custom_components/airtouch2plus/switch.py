@@ -27,15 +27,14 @@ async def async_setup_entry(
 class RoomControlSwitch(SwitchEntity, RestoreEntity):
     """Turns room control on or off. Off on a fresh install; keeps its state
     across restarts. On, room control sets the zone dampers (#24) and the
-    set-point (#25). Restoring to on sends nothing until a fresh status has
-    arrived.
+    set-point (#25). Turning it on while the aircon runs is a start (#110);
+    turning it off sends nothing. Restoring to on is not a start, and sends
+    nothing until a fresh status has arrived.
 
-    The baseline, the aircon's set-point and any set-point room control sent
-    and hadn't seen echoed are saved with the switch's state, so after a
-    restart the baseline is the user's set-point, not one room control had
-    moved to. So is a baseline still waiting to go back after switching off:
-    it still goes back after a restart. So are the own dampers of zones the
-    airflow floor holds open (#93), through a restart or a reload."""
+    When the set-point last moved is saved with the switch's state, so the
+    wait after a move carries on through a restart or a reload. So are the
+    set-points it knows of, to tell one changed by hand meanwhile, and the own
+    dampers of zones the airflow floor holds open (#93)."""
 
     _attr_should_poll = False
     _attr_has_entity_name = True
@@ -65,26 +64,19 @@ class RoomControlSwitch(SwitchEntity, RestoreEntity):
     @property
     def extra_restore_state_data(self) -> ExtraStoredData:
         return RestoredExtraData({
-            "baseline": self._runner.baseline,
-            "setpoint": self._runner.last_setpoint,
-            "sent": self._runner.sent_setpoint,
-            "restore": self._runner.pending_restore,
+            "moved": self._runner.last_move,
+            "setpoints": self._runner.known_setpoints,
             "spill": self._runner.spill_dampers,
         })
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
-        enabled = last is not None and last.state == STATE_ON
         if last is not None:
             extra = await self.async_get_last_extra_data()
             if extra is not None:
                 saved = extra.as_dict()
                 self._runner.restore_spill(saved.get("spill"))
-                if enabled:
-                    self._runner.restore(
-                        saved.get("baseline"), saved.get("setpoint"), saved.get("sent"))
-                else:
-                    self._runner.restore_pending(
-                        saved.get("restore"), saved.get("setpoint"), saved.get("sent"))
-        self._runner.set_enabled(enabled)
+                self._runner.restore_last_move(saved.get("moved"))
+                self._runner.restore_setpoints(saved.get("setpoints"))
+        self._runner.set_enabled(last is not None and last.state == STATE_ON, start=False)

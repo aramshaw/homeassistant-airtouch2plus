@@ -83,7 +83,7 @@ def make_world():
         ac_id=0, client=client, status="active", reason=None,
         zones={zone_id: advice for zone_id in ZONES},
         setpoint=SimpleNamespace(reason=SimpleNamespace(value="holding"), change=False, suggested=22),
-        baseline=22,
+        average=22,
     )
     entry = SimpleNamespace(runtime_data=runner, options={})
     climate = Airtouch2PlusClimateEntity(

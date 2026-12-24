@@ -8,9 +8,10 @@ Each zone runs a PI loop on its room temperature. The integrator starts at
 the zone's current damper, so a fresh controller moves the damper by the
 proportional term only.
 
-`supervise` is the outer loop (#21). When dampers alone can't bring a room to
-target, it recommends moving the aircon's set-point a whole degree at a time,
-within a band around a baseline the caller supplies.
+`supervise` is the outer loop (#21, #110). The room targets are the only
+targets: the aircon's set-point starts at their average and moves a whole
+degree at a time when the dampers alone can't bring the rooms to them. One set
+of rules serves cooling and heating.
 
 `config_from_options` reads the options screen's values (#22);
 `only_targets_changed` tells a target-only change from any other (#54).
@@ -19,8 +20,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
-from math import ceil
-from typing import Mapping
+from math import ceil, floor
+from typing import Iterable, Mapping
 
 _EPSILON = 1e-9
 
@@ -36,6 +37,7 @@ class Mode(Enum):
 class Reason(Enum):
     """Why a zone got the recommendation it did."""
 
+    STARTED = "started"  # the start: dampers fully open, set-point at the average target (#110)
     ADJUSTED = "adjusted"
     AIRFLOW_FLOOR = "airflow_floor"
     IN_DEADBAND = "in_deadband"
@@ -46,15 +48,12 @@ class Reason(Enum):
     MODE_NOT_SERVED = "mode_not_served"
     ZONE_OFF = "zone_off"
     SENSOR_STALE = "sensor_stale"
-    # Set-point supervisor (#21)
+    # Set-point supervisor (#21, #110)
     ROOM_SHORT = "room_short"
-    SATISFIED = "satisfied"
-    AT_BASELINE = "at_baseline"
+    EASING_OFF = "easing_off"
     AT_LIMIT = "at_limit"
     NO_ROOMS = "no_rooms"
     HOLDING = "holding"
-    SPILL_LIFT = "spill_lift"  # past the baseline the comfortable way, while the floor adds opening (#93)
-    RELAXED_RETURN = "relaxed_return"  # back towards the baseline while a room keeps getting colder (#100)
     # Set by the runner, not by this logic (#24)
     MANUAL_HOLD = "manual_hold"
     WAITING_FOR_STATUS = "waiting_for_status"
@@ -65,15 +64,17 @@ OLD_STALE_AFTER = 900.0  # the default before #68; a stored 900 means "never cha
 
 @dataclass(frozen=True)
 class Config:
-    """Tuning. Conservative placeholders until the options screen sets them.
+    """Tuning. A saved value is kept as it is: only unsaved ones get these.
 
-    Gains are in damper % per °C (Kp) and % per °C per second (Ki).
+    Gains are in damper % per °C (Kp) and % per °C per second (Ki). At the
+    defaults a room 0.5 °C off target crosses its damper's range in about 40
+    minutes, faster than the set-point moves (#110).
     """
 
-    kp_cool: float = 10.0
-    ki_cool: float = 0.02
-    kp_heat: float = 10.0
-    ki_heat: float = 0.02
+    kp_cool: float = 15.0
+    ki_cool: float = 0.05
+    kp_heat: float = 15.0
+    ki_heat: float = 0.05
     deadband: float = 0.3  # °C either side of target
     min_interval: float = 300.0  # seconds between changes to one zone
     step: int = 5  # damper %
@@ -82,12 +83,9 @@ class Config:
     # A backstop for a sensor that is still "available" but silent. Sensors
     # that report only on change can be quiet for hours in a steady room.
     stale_after: float = 21600.0  # seconds
-    # A saved value is kept as it is: only unsaved installs get these (#25).
-    short_threshold: float = 0.5  # °C beyond target, the wrong way, that counts as short
-    short_time: float = 600.0  # seconds a room must stay short
-    satisfied_time: float = 1200.0  # seconds every room must stay satisfied
+    short_threshold: float = 0.5  # °C beyond target, either way, before the set-point may move
     setpoint_step: int = 1  # °C per set-point move
-    max_offset: int = 3  # °C either side of baseline
+    max_offset: int = 3  # °C either side of the average room target
 
 
 @dataclass(frozen=True)
@@ -156,21 +154,23 @@ class Recommendation:
 
 
 @dataclass(frozen=True)
+class Watch:
+    """A room watched to tell whether it is still improving. `readings` holds
+    its (time, temperature) at each change over the last SETPOINT_WAIT;
+    `target` and `seen` are its target and the time when last watched."""
+
+    target: float
+    seen: float
+    readings: tuple[tuple[float, float], ...] = ()
+
+
+@dataclass(frozen=True)
 class SetpointState:
-    """What the supervisor carries between ticks.
+    """What the supervisor carries between ticks. `last_move` is when the
+    set-point last moved, by room control or by hand: the caller sets it."""
 
-    `short_since` maps a zone id to when it started being short. Timers are
-    cleared by a pause and restarted by every set-point move. The lift (#93)
-    has a timer of its own, so it waits a full satisfied time of its own
-    conditions. So does the relaxed move back (#100): `relaxed_from` holds
-    each room's demand when its wait started, for the trend check.
-    """
-
-    short_since: Mapping[int, float] = field(default_factory=dict)
-    satisfied_since: float | None = None
-    lift_since: float | None = None
-    relaxed_since: float | None = None
-    relaxed_from: Mapping[int, float] = field(default_factory=dict)
+    last_move: float | None = None
+    watches: Mapping[int, Watch] = field(default_factory=dict)  # by zone id
 
 
 @dataclass(frozen=True)
@@ -188,15 +188,16 @@ SETPOINT_MAX = 35
 # so is the damper step setting (#71).
 DAMPER_STEP = 5
 
-# The set-point lifts past the baseline only while every room's damper is at
-# or below this: the dampers then have room to open for the warmer air
-# (cooler, heating) (#93).
-HEADROOM = 80
-
-# The relaxed move back's trend check (#100): over its wait, a cold room has
-# moved at least this much further past its target the comfortable way, and
-# no room this much or more towards short. °C.
-TREND = 0.3
+# How long the set-point stays put after a move, in either direction, seconds
+# (#110). The rooms take 30 to 60 minutes to feel a move, so a shorter wait
+# sends the next one before the last has shown, and the set-point swings. It
+# is also how long a room is watched to tell whether it is still improving,
+# which means at least IMPROVING °C nearer its target.
+SETPOINT_WAIT = 4500.0
+IMPROVING = 0.3
+# A lost connection or a room sensor that can't be used for up to this long,
+# in seconds, doesn't restart a room's watch.
+WATCH_GAP = 900.0
 
 # Keys in the config entry's options (#22). Tuning values are stored under
 # Config's field names. Defined here, beside the parser, and re-exported by
@@ -281,8 +282,11 @@ def tick(
     snapshot: Snapshot,
     state: Mapping[int, ZoneState],
     config: Config = Config(),
+    *,
+    start: bool = False,
 ) -> tuple[dict[int, Recommendation], dict[int, ZoneState]]:
-    """Run one control step. Returns (recommendations, new state), both by zone id."""
+    """Run one control step. Returns (recommendations, new state), both by zone id.
+    `start` opens every active zone fully, and its loop carries on from there (#110)."""
     now = snapshot.now
     aircon_pause = _aircon_pause(snapshot.aircon)
     new_state: dict[int, ZoneState] = {}
@@ -302,6 +306,11 @@ def tick(
 
         error = _demand(snapshot.aircon.mode, zone)
         demand[zone.zone_id] = error
+        if start:
+            reasons[zone.zone_id] = Reason.STARTED
+            proposed[zone.zone_id] = 100
+            new_state[zone.zone_id] = replace(zs, integral=100.0, last_tick=now)
+            continue
         integral = zone.damper if zs.integral is None else zs.integral
         dt = 0.0 if zs.last_tick is None else max(0.0, now - zs.last_tick)
 
@@ -369,151 +378,110 @@ def tick(
     return recommendations, new_state
 
 
+def average_target(mode: Mode, zones: Iterable[Zone], now: float, config: Config = Config()) -> int | None:
+    """The set-point a start uses, and the middle of the set-point's limits
+    (#110): the average target of the zones that are on with a usable sensor,
+    in whole degrees. A half goes the lower-effort way: up when cooling, down
+    when heating. None with no such zone, or in a mode room control doesn't
+    serve."""
+    targets = [zone.target for zone in zones if _zone_pause(zone, now, config) is None]
+    if not targets or mode is Mode.OTHER:
+        return None
+    average = sum(targets) / len(targets)
+    return floor(average + 0.5 + _EPSILON) if mode is Mode.COOL else ceil(average - 0.5 - _EPSILON)
+
+
+def setpoint_limits(average: int, config: Config) -> tuple[int, int]:
+    """The lowest and highest set-point room control may send."""
+    return max(SETPOINT_MIN, average - config.max_offset), min(SETPOINT_MAX, average + config.max_offset)
+
+
 def supervise(
     snapshot: Snapshot,
     setpoint: int,
-    baseline: int,
+    average: int | None,
     state: SetpointState = SetpointState(),
     config: Config = Config(),
-    *,
-    restart_timers: bool = True,
 ) -> tuple[SetpointRecommendation, SetpointState]:
-    """Run one set-point step. `setpoint` is the aircon's current set-point and
-    `baseline` the one Auto started from (or the last manual change).
+    """Run one set-point step (#110). `setpoint` is the aircon's current
+    set-point and `average` the average room target (see `average_target`).
 
-    Rooms that are off or have a stale sensor are ignored. The caller applies a
-    recommendation and passes the aircon's set-point on the next call; a move
-    restarts the timers, so an unechoed move is not repeated early. A caller
-    that only shows the move passes `restart_timers=False`: the timers keep
-    running, and it restarts them itself when the move is applied.
+    Easing off: every room over-served (past its target by more than the
+    short threshold: too cool when cooling, too warm when heating) with its
+    damper at its minimum moves the set-point up when cooling, down when
+    heating. Pushing harder: a room under-served by more than the threshold
+    with its damper fully open, and no longer improving, moves it the other
+    way.
+
+    Rooms that are off or have a stale sensor are ignored. The caller sets
+    `last_move` when it applies a move, which starts the wait for the next.
     """
     now = snapshot.now
     pause = _aircon_pause(snapshot.aircon)
+    if pause is Reason.DISCONNECTED:
+        return SetpointRecommendation(None, pause), state
     if pause is not None:
-        return SetpointRecommendation(None, pause), SetpointState()
-
+        return SetpointRecommendation(None, pause), replace(state, watches={})
     mode = snapshot.aircon.mode
     rooms = [z for z in snapshot.zones if _zone_pause(z, now, config) is None]
-    if not rooms:
-        return SetpointRecommendation(None, Reason.NO_ROOMS), SetpointState()
+    # A room that is on with no usable reading keeps its watch as it was.
+    state = replace(state, watches={
+        **{z.zone_id: state.watches[z.zone_id] for z in snapshot.zones if z.on and z.zone_id in state.watches},
+        **{z.zone_id: _watch(state.watches.get(z.zone_id), z, now) for z in rooms},
+    })
+    if not rooms or average is None:
+        return SetpointRecommendation(None, Reason.NO_ROOMS), state
 
-    short_since = {
-        z.zone_id: state.short_since.get(z.zone_id, now)
-        for z in rooms
-        if z.damper >= 100 and _demand(mode, z) > config.short_threshold + _EPSILON
-    }
-    # Satisfied mirrors short: every room more than the short threshold past
-    # its target the comfortable way, so the set-point doesn't swing between
-    # two degrees when the right one lies between them (#76). A damper counts as near the lowest setting as far
-    # as the airflow floor needs it: the floor, not the room, is why it is
-    # open (#75).
-    near_minimum = _lowest(config) + config.step
-    satisfied = all(
-        _demand(mode, z) < -config.short_threshold - _EPSILON
-        and z.damper <= max(near_minimum, _floor_need(snapshot, z, config))
+    margin = config.short_threshold + _EPSILON
+    stuck = [
+        z for z in rooms
+        if z.damper >= 100 and _demand(mode, z) > margin and not _improving(mode, z, state.watches[z.zone_id].readings, now)
+    ]
+    # The runner never sends a damper below DAMPER_STEP. One the airflow floor
+    # holds open counts as at its minimum: the floor, not the room, is why it
+    # is open (#75).
+    lowest = max(DAMPER_STEP, _lowest(config))
+    over_served = all(
+        _demand(mode, z) < -margin and z.damper <= max(lowest, _floor_need(snapshot, z, config))
         for z in rooms
     )
-    baseline = min(SETPOINT_MAX, max(SETPOINT_MIN, baseline))
-    lower = max(SETPOINT_MIN, baseline - config.max_offset)
-    upper = min(SETPOINT_MAX, baseline + config.max_offset)
-
-    # The lift (#93): at or past the baseline the comfortable way (up when
-    # cooling, down when heating), while the airflow floor adds opening, every
-    # room at its target or past it the comfortable way, and every room's
-    # damper with room to open for the warmer (cooler, heating) air.
-    way = 1 if mode is Mode.COOL else -1
-    lift = (
-        (setpoint - baseline) * way >= 0
-        and _floor_holding(snapshot, config)
-        and all(_demand(mode, z) <= _EPSILON and z.damper <= HEADROOM for z in rooms)
-    )
-    # The relaxed move back (#100): short of the baseline (below it when
-    # cooling, above it when heating), no room short, none more than the
-    # deadband warmer (cooler, heating) than its target, and a cold room: more
-    # than the short threshold past its target the comfortable way, with its
-    # damper near the lowest setting. A room the airflow floor holds open
-    # doesn't count: the floor, not the set-point, is why it is cold.
-    demands = {z.zone_id: _demand(mode, z) for z in rooms}
-    cold = {
-        z.zone_id for z in rooms
-        if demands[z.zone_id] < -config.short_threshold - _EPSILON and z.damper <= near_minimum
-    }
-    relaxed = (
-        (setpoint - baseline) * way < 0
-        and not short_since
-        and all(d <= config.deadband + _EPSILON for d in demands.values())
-        and bool(cold)
-    )
-    satisfied_since = (state.satisfied_since if state.satisfied_since is not None else now) if satisfied else None
-    lift_since = (state.lift_since if state.lift_since is not None else now) if lift else None
-    if not relaxed:
-        relaxed_since, relaxed_from = None, {}
-    elif state.relaxed_since is None:
-        relaxed_since, relaxed_from = now, demands
+    easier = 1 if mode is Mode.COOL else -1
+    if stuck:
+        way, reason = -easier, Reason.ROOM_SHORT
+    elif over_served:
+        way, reason = easier, Reason.EASING_OFF
     else:
-        # A room missing when the wait started (paused then) starts from its
-        # first reading; a room present at the start keeps its start value.
-        relaxed_since, relaxed_from = state.relaxed_since, {**demands, **state.relaxed_from}
-    carried = SetpointState(short_since, satisfied_since, lift_since, relaxed_since, relaxed_from)
+        return SetpointRecommendation(None, Reason.HOLDING), state
 
-    if any(now - since >= config.short_time for since in short_since.values()):
-        if mode is Mode.COOL:
-            target = max(lower, setpoint - config.setpoint_step)
-            moved = target < setpoint
-        else:
-            target = min(upper, setpoint + config.setpoint_step)
-            moved = target > setpoint
-        if not moved:
-            return SetpointRecommendation(None, Reason.AT_LIMIT), carried
-        return _moved(target, Reason.ROOM_SHORT, rooms, now, carried, restart_timers, demands)
-
-    if lift_since is not None and now - lift_since >= config.satisfied_time:
-        target = min(upper, max(lower, setpoint + way * config.setpoint_step))
-        if (target - setpoint) * way <= 0:
-            return SetpointRecommendation(None, Reason.AT_LIMIT), carried
-        return _moved(target, Reason.SPILL_LIFT, rooms, now, carried, restart_timers, demands)
-
-    # While the lift's conditions hold, the lift wins: no move back meanwhile.
-    if not lift and satisfied_since is not None and now - satisfied_since >= config.satisfied_time:
-        if setpoint == baseline:
-            return SetpointRecommendation(None, Reason.AT_BASELINE), carried
-        if setpoint > baseline:
-            target = max(baseline, setpoint - config.setpoint_step)
-        else:
-            target = min(baseline, setpoint + config.setpoint_step)
-        return _moved(target, Reason.SATISFIED, rooms, now, carried, restart_timers, demands)
-
-    if relaxed_since is not None and now - relaxed_since >= 2 * config.satisfied_time:
-        # The trend check, against the demands when the wait started. The
-        # neediest room at its target and another cold looks the same on a
-        # settled hot afternoon as on a cooling night; only the night has a
-        # cold room getting colder.
-        drift = {z: d - relaxed_from[z] for z, d in demands.items()}
-        colder = any(drift[z] <= -TREND + _EPSILON for z in cold)
-        warmer = any(change >= TREND - _EPSILON for change in drift.values())
-        if colder and not warmer:
-            step = setpoint + way * config.setpoint_step
-            target = min(baseline, step) if way > 0 else max(baseline, step)
-            return _moved(target, Reason.RELAXED_RETURN, rooms, now, carried, restart_timers, demands)
-        # No trend over this wait: the next one starts from here.
-        carried = replace(carried, relaxed_since=now, relaxed_from=demands)
-
-    return SetpointRecommendation(None, Reason.HOLDING), carried
+    lower, upper = setpoint_limits(average, config)
+    target = min(upper, max(lower, setpoint + way * config.setpoint_step))
+    if (target - setpoint) * way <= 0:
+        return SetpointRecommendation(None, Reason.AT_LIMIT), state
+    if state.last_move is not None and now - state.last_move < SETPOINT_WAIT:
+        return SetpointRecommendation(None, Reason.HOLDING), state
+    return SetpointRecommendation(target, reason), state
 
 
-def _moved(
-    target: int, reason: Reason, rooms: list[Zone], now: float,
-    carried: SetpointState, restart_timers: bool, demands: Mapping[int, float],
-) -> tuple[SetpointRecommendation, SetpointState]:
-    """A move restarts every timer that is still running, unless the caller
-    only shows it (`restart_timers` False): then the timers carry on. The
-    relaxed move back's wait restarts from the demands at the move."""
-    if not restart_timers:
-        return SetpointRecommendation(target, reason), carried
-    return SetpointRecommendation(target, reason), SetpointState(
-        short_since={z.zone_id: now for z in rooms}, satisfied_since=now, lift_since=now,
-        relaxed_since=now, relaxed_from=demands,
-    )
+def _watch(watch: Watch | None, zone: Zone, now: float) -> Watch:
+    """The room's watch with this reading added, if it changed, less those
+    older than the one that held SETPOINT_WAIT ago. It starts afresh when the
+    target changed (#110: the room has had no time to follow it), or after a
+    gap longer than WATCH_GAP."""
+    readings = watch.readings if (
+        watch is not None and watch.target == zone.target and now - watch.seen <= WATCH_GAP) else ()
+    if not readings or zone.temperature != readings[-1][1]:
+        readings += ((now, zone.temperature),)
+    old = sum(when <= now - SETPOINT_WAIT for when, _ in readings)
+    return Watch(zone.target, now, readings[max(0, old - 1):])
+
+
+def _improving(mode: Mode, zone: Zone, readings: tuple[tuple[float, float], ...], now: float) -> bool:
+    """The room is at least IMPROVING nearer its target than SETPOINT_WAIT
+    ago, or hasn't been watched that long."""
+    since, temperature = readings[0]
+    if since > now - SETPOINT_WAIT:
+        return True
+    return _demand(mode, replace(zone, temperature=temperature)) - _demand(mode, zone) >= IMPROVING - _EPSILON
 
 
 def _aircon_pause(aircon: Aircon) -> Reason | None:
@@ -566,21 +534,9 @@ def _quantise(value: float, config: Config) -> int:
 def _floor_need(snapshot: Snapshot, zone: Zone, config: Config) -> int:
     """The damper the airflow floor needs from one zone, given the dampers of
     every other zone that is on (controlled or not), rounded up to the step."""
-    others = _open_total(snapshot) - (zone.damper if zone.on else 0)
+    others = sum(snapshot.other_dampers) + (snapshot.spill_damper or 0) + sum(
+        z.damper for z in snapshot.zones if z.on and z.zone_id != zone.zone_id)
     return ceil((config.airflow_floor - others) / config.step) * config.step
-
-
-def _open_total(snapshot: Snapshot) -> int:
-    """The total damper across every zone that is on, controlled or not."""
-    spill = snapshot.spill_damper or 0
-    return sum(snapshot.other_dampers) + spill + sum(z.damper for z in snapshot.zones if z.on)
-
-
-def _floor_holding(snapshot: Snapshot, config: Config) -> bool:
-    """The airflow floor is adding opening: the zones that are on add up to
-    less than one damper step over it, so no damper can close a step without
-    the floor opening one again (#93)."""
-    return _open_total(snapshot) < config.airflow_floor + config.step
 
 
 def _apply_airflow_floor(

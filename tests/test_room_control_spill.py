@@ -1,21 +1,13 @@
-"""Issue #93: a spill zone for the airflow floor, and a set-point lift past the
-starting point while the floor overcools.
+"""Issue #93: a spill zone for the airflow floor.
 
-Zones, sensors and temperatures here are made up.
+Zones, sensors and temperatures here are made up. The set-point lift #93 also
+added went with the baseline (#110): easing off replaces it.
 
 AC1 "a spill zone can be chosen in the tuning settings, with help text; none keeps today's behaviour"
     -> unit (test_options_flow.py: the form's field, saving, reopening, help text). "None" keeps today's
        behaviour: every existing floor test runs with no spill zone
 AC2 "the floor opens the spill zone first when it is on, and falls back as today when it is off"
     -> unit (tick: controlled and uncontrolled spill zones) + unit (runner: sends, zone off, manual change)
-AC3 "every controlled room at or below target and the floor adding opening: the set-point lifts one step
-    per satisfied time, up to the furthest-move limit, guarded by 80% headroom" -> unit (supervise)
-AC4 "a room going short brings the set-point back down under the existing rule" -> unit (supervise)
-AC5 "switching off still restores the starting point" -> closed loop (test_room_control_closed_loop.py)
-AC6 "simulated two-zone night with the floor active" -> closed loop (test_room_control_closed_loop.py)
-AC7 "docs/room-control.md updated, including the new reason" -> no test (docs)
-Decision "the move back towards the starting point keeps #76's margin" -> unit (locks in: below the
-    baseline, the lift's conditions alone don't move it)
 """
 from dataclasses import replace
 from types import SimpleNamespace
@@ -45,13 +37,11 @@ from custom_components.airtouch2plus.room_control import (
     Mode,
     Reason,
     Recommendation,
-    SetpointState,
     Settings,
     Snapshot,
     Zone,
     ZoneSettings,
     ZoneState,
-    supervise,
     tick,
 )
 from custom_components.airtouch2plus.room_control_runner import RoomControlRunner
@@ -60,9 +50,6 @@ CONFIG = Config()
 COOL_ON = Aircon(on=True, connected=True, mode=Mode.COOL)
 HEAT_ON = Aircon(on=True, connected=True, mode=Mode.HEAT)
 LOW = 30  # the lowest damper setting
-SATISFIED_TIME = CONFIG.satisfied_time
-SHORT_TIME = CONFIG.short_time
-HEADROOM = 80  # room_control.HEADROOM, the value docs/room-control.md documents
 
 
 def zone(zone_id, damper, temperature, target=22.0, now=0.0):
@@ -136,240 +123,6 @@ def test_while_the_aircon_is_off_the_spill_zone_is_left_alone():
     assert after[3].spill_base == 50
 
 
-# AC3: the lift
-
-
-def supervise_for(zones_at, *, seconds, setpoint, baseline, aircon=COOL_ON, other_dampers=(), apply=True,
-                  state=None, start=0.0):
-    """Tick once a minute; with `apply` a recommended set-point becomes the
-    next tick's set-point. Returns ([(now, recommendation)], set-point, state)."""
-    state = SetpointState() if state is None else state
-    out = []
-    for i in range(int(seconds // 60) + 1):
-        now = start + i * 60.0
-        rec, state = supervise(snap(*zones_at(now), now=now, aircon=aircon, other_dampers=other_dampers),
-                               setpoint, baseline, state, CONFIG)
-        out.append((now, rec))
-        if apply and rec.setpoint is not None:
-            setpoint = rec.setpoint
-    return out, setpoint, state
-
-
-def moves(out):
-    return [(now, rec.setpoint, rec.reason) for now, rec in out if rec.setpoint is not None]
-
-
-def overcooled(now):
-    """Two rooms, cool mode, target 22. Zone 1 is just below its target at
-    the lowest setting, within the short threshold, so the move back's margin
-    doesn't hold. The floor holds zone 2 open at 70 (30 + 70 = 100), and it
-    runs 1 °C cool."""
-    return [zone(1, LOW, 21.8, now=now), zone(2, 70, 21.0, now=now)]
-
-
-def test_the_set_point_lifts_a_step_per_satisfied_time_up_to_the_limit():
-    out, final, _ = supervise_for(overcooled, seconds=SATISFIED_TIME * 5, setpoint=24, baseline=24)
-
-    assert moves(out) == [
-        (SATISFIED_TIME, 25, Reason.SPILL_LIFT),
-        (SATISFIED_TIME * 2, 26, Reason.SPILL_LIFT),
-        (SATISFIED_TIME * 3, 27, Reason.SPILL_LIFT),
-    ]
-    assert final == 24 + CONFIG.max_offset
-    assert out[-1][1].reason is Reason.AT_LIMIT
-
-
-def test_the_lift_waits_the_satisfied_time():
-    out, _, _ = supervise_for(overcooled, seconds=SATISFIED_TIME - 60, setpoint=24, baseline=24)
-
-    assert moves(out) == []
-    assert out[-1][1].reason is Reason.HOLDING
-
-
-def test_the_lift_waits_a_full_satisfied_time_of_its_own_conditions():
-    """Every room more than the short threshold cool, with the floor adding
-    nothing, until 5 minutes before the satisfied time: the strict satisfied
-    rule's timer runs. Then the lift's conditions: the lift waits a full
-    satisfied time from when they started, not the satisfied rule's."""
-    start = SATISFIED_TIME - 5 * 60
-    out = run_phases(strictly_satisfied, overcooled, start=start, setpoint=24)
-
-    assert moves(out) == [(start + SATISFIED_TIME, 25, Reason.SPILL_LIFT)]
-
-
-def strictly_satisfied(now):
-    """Every room more than the short threshold cool at the lowest setting,
-    and the floor adding nothing: the satisfied rule's conditions. Returns
-    (zones, other dampers)."""
-    return [zone(1, LOW, 21.0, now=now), zone(2, LOW, 21.0, now=now)], (100,)
-
-
-def satisfied_and_lifting(now):
-    """The satisfied rule's conditions and the lift's at once: zone 2 runs
-    1 °C cool at 70, the opening the floor needs (30 + 70 = 100)."""
-    return [zone(1, LOW, 21.0, now=now), zone(2, 70, 21.0, now=now)], ()
-
-
-def run_phases(first, then, *, start, setpoint, baseline=24):
-    """`first` until `start`, then `then`, for a satisfied time more, once a
-    minute; a recommended set-point becomes the next tick's."""
-    state, out = SetpointState(), []
-    for i in range(int((start + SATISFIED_TIME) // 60) + 1):
-        now = i * 60.0
-        at = first(now) if now < start else then(now)
-        zones, other_dampers = at if isinstance(at, tuple) else (at, ())
-        rec, state = supervise(snap(*zones, now=now, other_dampers=other_dampers), setpoint, baseline, state, CONFIG)
-        out.append((now, rec))
-        setpoint = rec.setpoint or setpoint
-    return out
-
-
-def test_after_the_lift_s_conditions_the_move_back_waits_a_full_satisfied_time():
-    """Lifted to 25. The lift's conditions for most of the satisfied time,
-    then the satisfied rule's: the move back waits a full satisfied time from
-    when they started."""
-    start = SATISFIED_TIME - 5 * 60
-    out = run_phases(overcooled, strictly_satisfied, start=start, setpoint=25)
-
-    assert moves(out) == [(start + SATISFIED_TIME, 24, Reason.SATISFIED)]
-
-
-def test_while_the_lift_s_conditions_hold_the_lift_wins():
-    """Lifted to 25, with the satisfied rule's conditions throughout. The
-    lift's start 5 minutes before the satisfied rule is due: no move back
-    meanwhile, and the lift comes a satisfied time after they started."""
-    start = SATISFIED_TIME - 5 * 60
-    out = run_phases(strictly_satisfied, satisfied_and_lifting, start=start, setpoint=25)
-
-    assert moves(out) == [(start + SATISFIED_TIME, 26, Reason.SPILL_LIFT)]
-
-
-def test_heat_lifts_the_set_point_down():
-    def zones(now):
-        return [zone(1, LOW, 22.2, target=22.0, now=now), zone(2, 70, 23.0, target=22.0, now=now)]
-
-    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 2, setpoint=21, baseline=21, aircon=HEAT_ON)
-
-    assert moves(out) == [(SATISFIED_TIME, 20, Reason.SPILL_LIFT), (SATISFIED_TIME * 2, 19, Reason.SPILL_LIFT)]
-
-
-def test_the_lift_never_leaves_the_aircon_range():
-    out, final, _ = supervise_for(overcooled, seconds=SATISFIED_TIME * 4, setpoint=34, baseline=34)
-
-    assert final == 35  # baseline + 3 would be 37
-    assert out[-1][1].reason is Reason.AT_LIMIT
-
-
-@pytest.mark.parametrize("temperature", [22.0, 21.9])
-def test_a_room_at_its_target_still_allows_the_lift(temperature):
-    def zones(now):
-        return [zone(1, LOW, temperature, now=now), zone(2, 70, 21.0, now=now)]
-
-    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=24, baseline=24)
-
-    assert moves(out) == [(SATISFIED_TIME, 25, Reason.SPILL_LIFT)]
-
-
-def test_a_room_above_its_target_stops_the_lift():
-    # In the deadband, but above the target.
-    def zones(now):
-        return [zone(1, LOW, 22.1, now=now), zone(2, 70, 21.0, now=now)]
-
-    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=24, baseline=24)
-
-    assert moves(out) == []
-
-
-@pytest.mark.parametrize(
-    "dampers, other_dampers",
-    [
-        ((100,), ()),  # one zone on: the floor holds it fully open
-        ((15, HEADROOM + 5), ()),  # zone 1 set to 15 by hand: the floor holds zone 2 at 85
-        ((HEADROOM + 5,), (15,)),  # an uncontrolled zone at 15: the floor holds the room at 85
-    ],
-)
-def test_a_damper_past_the_headroom_stops_the_lift(dampers, other_dampers):
-    """The headroom guard: with a damper past 80%, the room has too little
-    room to open for the warmer air."""
-    assert sum(dampers) + sum(other_dampers) < CONFIG.airflow_floor + CONFIG.step  # the floor adds opening
-
-    def zones(now):
-        return [zone(z, damper, 21.8, now=now) for z, damper in enumerate(dampers, 1)]
-
-    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=24, baseline=24,
-                              other_dampers=other_dampers)
-
-    assert [m for m in moves(out) if m[2] is Reason.SPILL_LIFT] == []
-
-
-def test_a_damper_at_the_headroom_allows_the_lift():
-    # 20 (uncontrolled) + 80 = 100: the floor holds the room at exactly 80.
-    def zones(now):
-        return [zone(1, HEADROOM, 21.8, now=now)]
-
-    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME, setpoint=24, baseline=24, other_dampers=(20,))
-
-    assert moves(out) == [(SATISFIED_TIME, 25, Reason.SPILL_LIFT)]
-
-
-@pytest.mark.parametrize(
-    "dampers, other_dampers",
-    [
-        ((LOW, 75), ()),  # 105: one step over the floor
-        ((LOW, LOW), (100,)),  # another zone is open
-    ],
-)
-def test_without_the_floor_adding_opening_there_is_no_lift(dampers, other_dampers):
-    def zones(now):
-        return [zone(z, damper, 21.8, now=now) for z, damper in enumerate(dampers, 1)]
-
-    out, _, _ = supervise_for(zones, seconds=SATISFIED_TIME * 3, setpoint=24, baseline=24,
-                              other_dampers=other_dampers)
-
-    assert moves(out) == []
-
-
-def test_the_uncontrolled_spill_zone_counts_towards_the_floor():
-    # 30 + 30 + 60 = 120 with the spill zone: the floor needs nothing.
-    def zones(now):
-        return [zone(1, LOW, 21.8, now=now), zone(2, LOW, 21.8, now=now)]
-
-    rec = None
-    state = SetpointState()
-    for i in range(int(SATISFIED_TIME // 60) + 1):
-        now = i * 60.0
-        rec, state = supervise(snap(*zones(now), now=now, spill_zone=3, spill_damper=60), 24, 24, state, CONFIG)
-
-    assert rec.setpoint is None
-
-
-def test_below_the_baseline_the_lift_rule_alone_does_not_move_it_back():
-    """Locks in the decision on #93: the move back towards the starting point
-    keeps #76's margin. Zone 1 is within the short threshold of its target."""
-    out, _, _ = supervise_for(overcooled, seconds=SATISFIED_TIME * 3, setpoint=23, baseline=24)
-
-    assert moves(out) == []
-    assert out[-1][1].reason is Reason.HOLDING
-
-
-# AC4: a room going short brings it back down
-
-
-def test_a_short_room_brings_a_lifted_set_point_back_down():
-    lifted, setpoint, state = supervise_for(overcooled, seconds=SATISFIED_TIME, setpoint=24, baseline=24)
-    assert setpoint == 25
-
-    def short(now):
-        return [zone(1, 100, 22.6, now=now), zone(2, 70, 21.0, now=now)]
-
-    # The lift restarted the short timers: the short time runs from it.
-    out, final, _ = supervise_for(short, seconds=SHORT_TIME, setpoint=setpoint, baseline=24, state=state,
-                                  start=SATISFIED_TIME + 60)
-
-    assert moves(out) == [(SATISFIED_TIME + SHORT_TIME, 24, Reason.ROOM_SHORT)]
-    assert final == 24
-
-
 # AC2 through the runner
 
 
@@ -401,7 +154,7 @@ def spill_system(spill_power=GroupPower.ON, spill_zone=SPILL, manual_hold=3600.0
     runner = RoomControlRunner(FakeHass(states), client, settings, clock=clock)
     room_control = switch_platform.RoomControlSwitch(runner)
     if saved is None:
-        runner.set_enabled(True)
+        runner.set_enabled(True, start=False)  # already running: not a start (#110)
     else:
         _restored_with(room_control, switch, saved)
     sys = SimpleNamespace(clock=clock, client=client, states=states, runner=runner, switch=room_control)
